@@ -1,0 +1,13 @@
+[package]
+name = "host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+provekit-common.workspace = true
+provekit-prover.workspace = true
+provekit-verifier.workspace = true

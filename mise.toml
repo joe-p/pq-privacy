@@ -1,0 +1,2 @@
+[tools]
+"cargo:provekit-cli" = "1.0.3"
