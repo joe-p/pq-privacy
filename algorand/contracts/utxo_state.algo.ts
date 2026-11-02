@@ -5,6 +5,7 @@ import {
   BoxMap,
   bytes,
   Global,
+  GlobalState,
   gtxn,
   itxn,
   TransactionType,
@@ -17,6 +18,10 @@ import { Uint256 } from "@algorandfoundation/algorand-typescript/arc4";
 @contract({ avmVersion: 13 })
 export class UtxoState extends PoseidonBn254RotatingTree {
   nullifiers = BoxMap<Uint256, bytes<0>>({ keyPrefix: "n" });
+
+  // Account authorized to submit state-changing calls. It is supplied at create
+  // time and can be rotated by the current sender without changing ownership.
+  sender = GlobalState<Account>({ key: "s" });
 
   private maybeCoverFee(coverageAmount: uint64) {
     // Don't do anything if...
@@ -57,17 +62,36 @@ export class UtxoState extends PoseidonBn254RotatingTree {
     }
   }
 
+  /**
+   * Initialize the authorized sender at create time. The sender is deliberately
+   * independent of the creator, which may be a different relayer account.
+   */
+  createApplication(sender: Account) {
+    assert(sender !== Global.zeroAddress, "Sender cannot be zero address");
+    this.sender.value = sender;
+  }
+
   bootstrapMerkleTree() {
     assert(!this.zeroHashes.exists, "Merkle tree already initialized");
     this.bootstrap();
   }
 
-  /** Assert that the sender address is the creator, which is an account generated within the TEE */
+  /** Assert that the transaction was submitted by the currently authorized sender. */
   assertSender() {
     assert(
-      Txn.sender === Global.creatorAddress,
-      "txn must be sent from creator",
+      Txn.sender === this.sender.value,
+      "txn must be sent from authorized sender",
     );
+  }
+
+  /**
+   * Rotate the authorized sender. Only the current sender may hand off the role,
+   * which lets a TEE-generated account be replaced without recreating the app.
+   */
+  rotateSender(newSender: Account) {
+    this.assertSender();
+    assert(newSender !== Global.zeroAddress, "Sender cannot be zero address");
+    this.sender.value = newSender;
   }
 
   /**

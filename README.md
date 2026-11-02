@@ -317,20 +317,27 @@ implementation when building a real tree/witness service.
 The Algorand contract in `algorand/contracts/utxo_state.algo.ts` exposes:
 
 ```text
+createApplication(sender)
+assertSender()
+rotateSender(newSender)
 deposit(payment, outputLeaf)
 sealEpoch()
 spend(utxoRoots, utxoEpochs, utxoFees, nullifiers, outs)
 withdraw(utxoRoots, utxoEpochs, utxoFees, nullifiers, outs, recipient, withdrawAmount)
 ```
 
-All methods require the creator (the verifier/relayer account) as sender. The
-contract does not verify zk proofs on-chain; the creator validates the proof
-first and then submits only the verified public inputs.
+The authorized sender is stored separately from the app creator and is supplied
+as an argument to `createApplication(sender)`. It can be any account, not necessarily the
+creator. The current sender can rotate it with `rotateSender` without recreating
+the app or changing ownership. All other state-changing methods require the
+current sender. The contract does not verify zk proofs on-chain; the sender (the
+verifier/relayer account) validates the proof first and then submits only the
+verified public inputs.
 
 - `deposit` reads the deposit amount from the grouped payment, checks that the payment goes to the app, then appends the deposit commitment to the tree.
 - `sealEpoch` seals the current tree as an epoch and starts a fresh tree. It is
-  normally triggered automatically when the tree fills, but the creator can also
-  seal a partial epoch.
+  normally triggered automatically when the tree fills, but the current sender
+  can also seal a partial epoch.
 - `spend` validates one authenticated root and epoch per input, records
   nullifiers, and appends output commitments. Because each input carries its own
   root, a single spend can combine notes from different epochs.
@@ -339,7 +346,9 @@ first and then submits only the verified public inputs.
   minimum balance, and pays `withdrawAmount` to `recipient` with an inner
   payment.
 - `spend` and `withdraw` use the public fee to cover nullifier box MBR, then pass
-  any excess to the existing grouped fee-coverage helper.
+  any excess to the existing grouped fee-coverage helper. A sender with no ALGO
+  can therefore submit these calls when the next transaction in the group is a
+  zero-amount payment back to the app.
 
 Roots from the current epoch are checked against the recent-root cache. Roots
 from older epochs are checked against the final root stored in that epoch's box,
@@ -359,8 +368,10 @@ so rotating the tree never makes unspent notes unspendable.
 
 The Algorand contract lives in `algorand/contracts/`. Its end-to-end tests compile
 the contract to ARC-56, deploy it to AlgoKit LocalNet, and exercise bootstrap,
-deposit, spend, withdrawal, nullifier, root, sender, balance, and fee checks
-through [`@algosdk/future`](https://github.com/algorandfoundation/algosdk-future-ts).
+deposit, spend, withdrawal, nullifier, root, sender rotation, balance, and fee
+checks through [`@algosdk/future`](https://github.com/algorandfoundation/algosdk-future-ts).
+Tests create the app with a zero-ALGO sender and use the app-paid grouped fee
+path for spends and withdrawals.
 
 Start LocalNet once:
 
