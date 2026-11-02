@@ -4,3 +4,5 @@
 
 /circuit/target
 node_modules/
+
+/algorand/.artifacts/

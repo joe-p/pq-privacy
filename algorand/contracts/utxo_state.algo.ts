@@ -1,5 +1,6 @@
 import {
   assert,
+  contract,
   BoxMap,
   bytes,
   Global,
@@ -12,6 +13,7 @@ import {
 import { PoseidonBn254RotatingTree } from "./rotating_tree.algo";
 import { Uint256 } from "@algorandfoundation/algorand-typescript/arc4";
 
+@contract({ avmVersion: 13 })
 export class UtxoState extends PoseidonBn254RotatingTree {
   nullifiers = BoxMap<Uint256, bytes<0>>({ keyPrefix: "n" });
 

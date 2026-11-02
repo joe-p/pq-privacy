@@ -64,6 +64,7 @@ export class RotatingMerkleTree extends Contract {
     this.epochId.value = 0;
     // The empty tree root
     this.lastComputedRoot.value = tree[TREE_DEPTH - 1];
+    this.addRoot(tree[TREE_DEPTH - 1]);
   }
 
   protected addLeaf(leafHash: Uint256): void {

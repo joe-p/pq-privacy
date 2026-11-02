@@ -218,3 +218,31 @@ implementation when building a real tree/witness service.
   low-entropy secret could be brute-forced.
 - A real pool must also handle encrypted note delivery so receivers learn the
   openings of their output notes.
+
+## Contract e2e tests
+
+The Algorand contract lives in `algorand/contracts/`. Its end-to-end tests compile
+the contract to ARC-56, deploy it to AlgoKit LocalNet, and exercise bootstrap,
+spend, nullifier, root, sender, and fee checks through
+[`@algosdk/future`](https://github.com/algorandfoundation/algosdk-future-ts).
+
+Start LocalNet once:
+
+```sh
+algokit localnet start
+```
+
+Then run the tests:
+
+```sh
+cd algorand
+pnpm install
+pnpm test:e2e
+```
+
+The test suite compiles the contract itself, so no separate build step is
+required. To only produce the ARC-56 artifact:
+
+```sh
+pnpm build:contract
+```

@@ -198,12 +198,21 @@ importers:
   .:
     dependencies:
       '@algorandfoundation/algorand-typescript':
-        specifier: ^1.3.1
-        version: 1.3.1(tslib@2.9.1)
+        specifier: 1.4.0-beta.1
+        version: 1.4.0-beta.1(tslib@2.9.1)
       '@algorandfoundation/puya-ts':
-        specifier: ^1.3.1
-        version: 1.3.1
+        specifier: 1.4.0-beta.1
+        version: 1.4.0-beta.1
+      '@algosdk/future':
+        specifier: 0.14.0
+        version: 0.14.0(algosdk@3.9.0)
+      algosdk:
+        specifier: ^3.9.0
+        version: 3.9.0
     devDependencies:
+      '@types/node':
+        specifier: ^26.6.6
+        version: 26.6.6
       eslint:
         specifier: ^10.14.0
         version: 10.14.0
@@ -215,7 +224,7 @@ importers:
         version: 7.0.2
       vitest:
         specifier: ^5.0.5
-        version: 5.0.5(vite@8.3.5)
+        version: 5.0.5(@types/node@26.6.6)(vite@8.3.5(@types/node@26.6.6))
 
 packages:
 
@@ -223,14 +232,14 @@ packages:
     resolution: {integrity: sha512-+X06PW7w2zWJWPp91pHoLMQizrq7E33Y1Mj/Hz/hkLiASXWwMKVX5QsQCbvsMYk+guqayCwB6782VngLR8d1RA==}
     engines: {node: '>=22.0'}
 
-  '@algorandfoundation/algorand-typescript@1.3.1':
-    resolution: {integrity: sha512-FpXSD0NpJi6HF7tpoPcWG0Ab/xoy4VcTSInl3ExiD14Z8iBsJWGIsDV5LHu5YXjclvp9XQ7x2ujH911AHxzpsg==}
+  '@algorandfoundation/algorand-typescript@1.4.0-beta.1':
+    resolution: {integrity: sha512-rNRbIU2X8w2bAf3u3ekzPj/R4834gWfaYnk70zg2VK6OSH7ilaBlFbgQOG/yHg3tYNavFZiJSr/lktSAEfNqrQ==}
     engines: {node: '>=22.11.0'}
     peerDependencies:
       tslib: ^2.6.2
 
-  '@algorandfoundation/puya-ts@1.3.1':
-    resolution: {integrity: sha512-DAS/D1IH/q5vV2s6zBbuzYnjCmK+M1WN0eE3oWPO04OF+2dwZ8ItwWig9r82O82vAO6R1Ape2UgUM0uolLls8A==}
+  '@algorandfoundation/puya-ts@1.4.0-beta.1':
+    resolution: {integrity: sha512-H7K0o2B5chfnCKiBnzsdeoz1RqMAryZRNrMXgrsv8DbZ9XBDb4ZWTZrYGUzevW+35/Ap0pyM0PCzVNyhHae5dA==}
     engines: {node: '>=22.11.0'}
     hasBin: true
     bundledDependencies:
@@ -240,6 +249,32 @@ packages:
 
   '@algorandfoundation/xhd-wallet-api@2.0.0-canary.1':
     resolution: {integrity: sha512-U6rSWMO6FKDLvMxWtfKyW5ctqSy2NrONWTU/jOA+BX0SGru0GPXsxwzFdcPa5w+X055V/xVVsr8eA3xA+m/5jA==}
+
+  '@algosdk/app-client@0.7.0':
+    resolution: {integrity: sha512-+YP9VlzJtj2S+kQmOLfno7SPXrTKItWHv3gdnDXJ9RyjwSBPaiW9W8RR3WNS1pIa2E/xXEtbFiMyc0x6xEp+mQ==}
+    peerDependencies:
+      algosdk: ^3.8.0
+
+  '@algosdk/future@0.14.0':
+    resolution: {integrity: sha512-nZnA2NncW3DsZjoGA0NM448+CJmi1wCE0T8S4PTCcQlPEB91y2v74RXvXJ6oWR7Y87+QjEw4GAZMBkA/LGLryg==}
+    peerDependencies:
+      algosdk: ^3.8.0
+
+  '@algosdk/localnet@0.4.0':
+    resolution: {integrity: sha512-NnAPhwUhMYl54OvcXPknaEKWc2K+T+LPVdn4qMwgTRVKZYxWRIsPNRclqhQ3laWvkYcuDLsKU2u3Ql9QfLCiVA==}
+    peerDependencies:
+      algosdk: ^3.8.0
+
+  '@algosdk/transaction-composer@0.5.0':
+    resolution: {integrity: sha512-UYmMVodCXPsrb9dDJ2HLc/9uwGbsKn6BExGoUAu5SXRtsxeqC5grs26D11DE4BwpBbFnrm3my1PwMNjkEYTD5g==}
+    peerDependencies:
+      algosdk: ^3.8.0
+
+  '@algosdk/typed-client-generator@0.5.0':
+    resolution: {integrity: sha512-RVjNlJWIugeAXeXjSjKs9MJogt8tff9BmQyFeqIsrb8TtscOe/E9/hotM2ExgPGTzD1tyYKIZNJBDX8eMzSB/A==}
+    hasBin: true
+    peerDependencies:
+      algosdk: ^3.8.0
 
   '@cacheable/memory@2.2.0':
     resolution: {integrity: sha512-CTLKqLItRCEixEAewD3/j9DB3/o96gpTPD4eJ1v+DGOlxZRZncRQkGYqqnAGCscYd6RNeXfGeiuCphsPtqyIfQ==}
@@ -455,6 +490,9 @@ packages:
   '@types/json-schema@7.0.15':
     resolution: {integrity: sha512-5+fP8P8MFNC+AyZCDxrB2pkZFPGzqQWUzpSeuuVLvm8VMcorNYavBqoFcxK8bQz4Qsbn4oUEEem4wDLfcysGHA==}
 
+  '@types/node@26.6.6':
+    resolution: {integrity: sha512-MzQj+8Kx3XI40OmUAE6Qoh58ZMNstNNMwn2nfd3qWsfe7nDNSqJNzes4njhz6AHwrSHOffSLwXU6yb474Q4aog==}
+
   '@typescript/typescript-aix-ppc64@7.0.2':
     resolution: {integrity: sha512-MTKKkWB7p/0E9xi1d1tHtZ5PiLkGEMIq88pK2CubZjOsLtYTLqhgIgi6zepFa+9GHZ6h05NMCkQxGKiPXMxXtQ==}
     engines: {node: '>=16.20.0'}
@@ -612,6 +650,10 @@ packages:
   algorand-msgpack@1.1.0:
     resolution: {integrity: sha512-08k7pBQnkaUB5p+jL7f1TRaUIlTSDE0cesFu1mD7llLao+1cAhtvvZmGE3OnisTd0xOn118QMw74SRqddqaYvw==}
     engines: {node: '>= 14'}
+
+  algosdk@3.9.0:
+    resolution: {integrity: sha512-v6DoM9UNWVmoKAhF9a/jQa6TnvCB5kf+lDlURdS3Qn1gLGxmEtkLmW5aUzBzgJXp18euvm8eS/0bNYFdB9bcVQ==}
+    engines: {node: '>=22.0'}
 
   arcsecond@5.0.0:
     resolution: {integrity: sha512-J/fHdyadnsIencRsM6oUSsraCKG+Ni9Udcgr/eusxjTzX3SEQtCUQSpP0YtImFPfIK6DdT1nqwN0ng4FqNmwgA==}
@@ -822,6 +864,15 @@ packages:
 
   isexe@2.0.0:
     resolution: {integrity: sha512-RHxMLp9lnKHGHRng9QFhRCMbYAcVpn69smSGcq3f36xjgVVWThj4qqLbTLlq7Ssj8B+fIQ1EuCEGI2lKsyQeIw==}
+
+  js-sha256@0.9.0:
+    resolution: {integrity: sha512-sga3MHh9sgQN2+pJ9VYZ+1LPwXOxuBJBA5nrR5/ofPfuiJBE2hnjsaN8se8JznOmGLN2p49Pe5U/ttafcs/apA==}
+
+  js-sha3@0.8.0:
+    resolution: {integrity: sha512-gF1cRrHhIzNfToc802P800N8PpXS+evLLXfsVpowqmAFR9uwbi89WvXg2QspOmXL8QL86J4T1EpFu+yUkwJY3Q==}
+
+  js-sha512@0.8.0:
+    resolution: {integrity: sha512-PWsmefG6Jkodqt+ePTvBZCSMFgN7Clckjd0O7su3I0+BW2QWUTJNzjktHsztGLhncP2h8mcF9V9Y2Ha59pAViQ==}
 
   json-bigint@1.0.0:
     resolution: {integrity: sha512-SiPv/8VpZuWbvLSMtTDU8hEfrZWg/mH/nV/b4o0CYbSxu1UIQPLdwKOCIyLQX+VIPO5vrLX3i8qtqFyhdPSUSQ==}
@@ -1077,6 +1128,9 @@ packages:
     engines: {node: '>=16.20.0'}
     hasBin: true
 
+  undici-types@8.9.0:
+    resolution: {integrity: sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg==}
+
   uri-js@4.4.1:
     resolution: {integrity: sha512-7rKUyy33Q1yc98pQ1DAmLtwX109F7TIfWlW1Ydo8Wl1ii1SeHieeh0HHfPeL2fMXK6z0s8ecKs9frCuLJvndBg==}
 
@@ -1209,14 +1263,14 @@ snapshots:
       tweetnacl: 1.0.3
       vlq: 2.0.4
 
-  '@algorandfoundation/algorand-typescript@1.3.1(tslib@2.9.1)':
+  '@algorandfoundation/algorand-typescript@1.4.0-beta.1(tslib@2.9.1)':
     dependencies:
       tslib: 2.9.1
 
-  '@algorandfoundation/puya-ts@1.3.1':
+  '@algorandfoundation/puya-ts@1.4.0-beta.1':
     dependencies:
       '@algorandfoundation/algokit-utils': 10.0.0-beta.4
-      '@algorandfoundation/algorand-typescript': 1.3.1(tslib@2.9.1)
+      '@algorandfoundation/algorand-typescript': 1.4.0-beta.1(tslib@2.9.1)
       arcsecond: 5.0.0
       argparse: 2.0.1
       chalk: 5.6.2
@@ -1240,6 +1294,35 @@ snapshots:
       ajv: 8.20.0
       algo-msgpack-with-bigint: 2.1.1
       bn.js: 5.2.5
+
+  '@algosdk/app-client@0.7.0(algosdk@3.9.0)':
+    dependencies:
+      '@algosdk/transaction-composer': 0.5.0(algosdk@3.9.0)
+      algosdk: 3.9.0
+
+  '@algosdk/future@0.14.0(algosdk@3.9.0)':
+    dependencies:
+      '@algosdk/app-client': 0.7.0(algosdk@3.9.0)
+      '@algosdk/localnet': 0.4.0(algosdk@3.9.0)
+      '@algosdk/transaction-composer': 0.5.0(algosdk@3.9.0)
+      '@algosdk/typed-client-generator': 0.5.0(algosdk@3.9.0)
+      algosdk: 3.9.0
+
+  '@algosdk/localnet@0.4.0(algosdk@3.9.0)':
+    dependencies:
+      '@algosdk/transaction-composer': 0.5.0(algosdk@3.9.0)
+      algosdk: 3.9.0
+      tweetnacl: 1.0.3
+
+  '@algosdk/transaction-composer@0.5.0(algosdk@3.9.0)':
+    dependencies:
+      algosdk: 3.9.0
+
+  '@algosdk/typed-client-generator@0.5.0(algosdk@3.9.0)':
+    dependencies:
+      '@algosdk/transaction-composer': 0.5.0(algosdk@3.9.0)
+      algosdk: 3.9.0
+      prettier: 3.9.10
 
   '@cacheable/memory@2.2.0':
     dependencies:
@@ -1396,6 +1479,10 @@ snapshots:
 
   '@types/json-schema@7.0.15': {}
 
+  '@types/node@26.6.6':
+    dependencies:
+      undici-types: 8.9.0
+
   '@typescript/typescript-aix-ppc64@7.0.2':
     optional: true
 
@@ -1456,14 +1543,14 @@ snapshots:
   '@typescript/typescript-win32-x64@7.0.2':
     optional: true
 
-  '@vitest/mocker@5.0.5(vite@8.3.5)':
+  '@vitest/mocker@5.0.5(vite@8.3.5(@types/node@26.6.6))':
     dependencies:
       '@jridgewell/trace-mapping': 0.3.31
       '@vitest/spy': 5.0.5
       estree-walker: 3.0.3
       magic-string: 1.4.5
     optionalDependencies:
-      vite: 8.3.5
+      vite: 8.3.5(@types/node@26.6.6)
 
   '@vitest/spy@5.0.5': {}
 
@@ -1490,6 +1577,17 @@ snapshots:
   algo-msgpack-with-bigint@2.1.1: {}
 
   algorand-msgpack@1.1.0: {}
+
+  algosdk@3.9.0:
+    dependencies:
+      algorand-msgpack: 1.1.0
+      hi-base32: 0.5.1
+      js-sha256: 0.9.0
+      js-sha3: 0.8.0
+      js-sha512: 0.8.0
+      json-bigint: 1.0.0
+      tweetnacl: 1.0.3
+      vlq: 2.0.4
 
   arcsecond@5.0.0: {}
 
@@ -1685,6 +1783,12 @@ snapshots:
       is-extglob: 2.1.1
 
   isexe@2.0.0: {}
+
+  js-sha256@0.9.0: {}
+
+  js-sha3@0.8.0: {}
+
+  js-sha512@0.8.0: {}
 
   json-bigint@1.0.0:
     dependencies:
@@ -1917,11 +2021,13 @@ snapshots:
       '@typescript/typescript-win32-arm64': 7.0.2
       '@typescript/typescript-win32-x64': 7.0.2
 
+  undici-types@8.9.0: {}
+
   uri-js@4.4.1:
     dependencies:
       punycode: 2.3.1
 
-  vite@8.3.5:
+  vite@8.3.5(@types/node@26.6.6):
     dependencies:
       lightningcss: 1.33.0
       picomatch: 4.0.7
@@ -1929,12 +2035,13 @@ snapshots:
       rolldown: 1.2.16
       tinyglobby: 0.2.17
     optionalDependencies:
+      '@types/node': 26.6.6
       fsevents: 2.3.3
 
-  vitest@5.0.5(vite@8.3.5):
+  vitest@5.0.5(@types/node@26.6.6)(vite@8.3.5(@types/node@26.6.6)):
     dependencies:
       '@types/chai': 5.2.3
-      '@vitest/mocker': 5.0.5(vite@8.3.5)
+      '@vitest/mocker': 5.0.5(vite@8.3.5(@types/node@26.6.6))
       chai: 6.3.0
       es-module-lexer: 2.3.2
       expect-type: 1.4.0
@@ -1945,8 +2052,10 @@ snapshots:
       tinybench: 6.2.2
       tinyexec: 1.3.1
       tinyglobby: 0.2.17
-      vite: 8.3.5
+      vite: 8.3.5(@types/node@26.6.6)
       why-is-node-running: 3.2.1
+    optionalDependencies:
+      '@types/node': 26.6.6
     transitivePeerDependencies:
       - msw
 
