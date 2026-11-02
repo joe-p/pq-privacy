@@ -4,6 +4,7 @@ import {
   clone,
   Contract,
   FixedArray,
+  Global,
   GlobalState,
   op,
   uint64,
@@ -34,6 +35,11 @@ export class RotatingMerkleTree extends Contract {
   // Track epochs and cache the last computed root for sealing
   epochId = GlobalState<uint64>({ key: "e" });
   lastComputedRoot = GlobalState<Uint256>({ key: "lr" });
+
+  // Total value of notes that have been deposited but not yet spent or
+  // withdrawn. This is tracked separately from the app account balance so
+  // storage growth can never consume funds backing outstanding notes.
+  poolLiability = GlobalState<uint64>({ key: "pl" });
 
   epochBoxes = BoxMap<uint64, FixedArray<Uint256, typeof EPOCHS_PER_BOX>>({
     keyPrefix: "e",
@@ -70,6 +76,7 @@ export class RotatingMerkleTree extends Contract {
     this.subtree.value = clone(tree);
     this.epochId.value = 0;
     this.lastComputedRoot.value = emptyRoot;
+    this.poolLiability.value = 0;
     this.addRoot(emptyRoot);
   }
 
@@ -128,6 +135,15 @@ export class RotatingMerkleTree extends Contract {
 
     const epochBox = this.epochBoxes(epochBoxKey);
     epochBox.create();
+
+    // Creating a new epoch box increases the app's minimum balance. Require
+    // that increase to be covered by funds which are not backing outstanding
+    // notes, otherwise sealing would silently lock deposit principal.
+    assert(
+      Global.currentApplicationAddress.balance >=
+        Global.currentApplicationAddress.minBalance + this.poolLiability.value,
+      "Epoch storage must be funded separately from deposits",
+    );
 
     epochBox.value[index] = this.lastComputedRoot.value;
 

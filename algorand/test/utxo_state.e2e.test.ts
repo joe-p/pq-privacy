@@ -21,7 +21,7 @@ type DeployedApp = {
   appAddress: UtxoStateClient["appAddress"];
 };
 
-async function deployApp(): Promise<DeployedApp> {
+async function deployApp(funding = 5_000_000n): Promise<DeployedApp> {
   const creator = await localnet.generateAccount({ fund: 10_000_000n });
 
   const { appClient, appAddress } = await UtxoStateClient.create.bare({
@@ -35,7 +35,7 @@ async function deployApp(): Promise<DeployedApp> {
     .addPayment({
       sender: creator,
       receiver: appAddress,
-      amount: 5_000_000n,
+      amount: funding,
       feePercent: 1,
     })
     .execute(localnet.algod);
@@ -174,6 +174,10 @@ describe("UtxoState e2e", () => {
     const emptyRoot = await lastRoot(appClient);
     expect(emptyRoot).not.toBe(0n);
 
+    // Fund the spend fee with a real note, then spend against the empty root
+    // that is still present in the recent-root cache.
+    await deposit(appClient, creator, { amount: 100_000n, outputLeaf: 0n });
+
     // The empty root must be spendable immediately after bootstrap.
     await spend(appClient, creator, {
       roots: [emptyRoot],
@@ -182,7 +186,8 @@ describe("UtxoState e2e", () => {
     });
 
     const after = await appClient.state.global();
-    expect(after.keys.treeIndex).toBe(2n);
+    expect(after.keys.treeIndex).toBe(3n);
+    expect(after.keys.poolLiability).toBe(0n);
     expect(await lastRoot(appClient)).not.toBe(emptyRoot);
   });
 
@@ -192,6 +197,7 @@ describe("UtxoState e2e", () => {
     await bootstrap(appClient, creator);
     const emptyRoot = await lastRoot(appClient);
 
+    await deposit(appClient, creator, { amount: 100_000n, outputLeaf: 0n });
     await spend(appClient, creator, {
       roots: [emptyRoot],
       nullifiers: [5n],
@@ -199,7 +205,8 @@ describe("UtxoState e2e", () => {
     });
 
     const state = await appClient.state.global();
-    expect(state.keys.treeIndex).toBe(1n);
+    expect(state.keys.treeIndex).toBe(2n);
+    expect(state.keys.poolLiability).toBe(0n);
     expect(await lastRoot(appClient)).toBe(emptyRoot);
   });
 
@@ -220,6 +227,7 @@ describe("UtxoState e2e", () => {
     const nullifiers = [11n, 12n];
     const outs = [13n, 14n];
 
+    await deposit(appClient, creator, { amount: 100_000n, outputLeaf: 0n });
     await spend(appClient, creator, {
       roots: [emptyRoot],
       nullifiers,
@@ -227,8 +235,9 @@ describe("UtxoState e2e", () => {
     });
 
     const global = await appClient.state.global();
-    expect(global.keys.treeIndex).toBe(2n);
-    expect(global.keys.rootCounter).toBe(3n);
+    expect(global.keys.treeIndex).toBe(3n);
+    expect(global.keys.rootCounter).toBe(4n);
+    expect(global.keys.poolLiability).toBe(0n);
     expect(await lastRoot(appClient)).not.toBe(emptyRoot);
 
     const boxes = await appClient.state.box();
@@ -241,6 +250,7 @@ describe("UtxoState e2e", () => {
     await bootstrap(appClient, creator);
 
     const nullifiers = [21n, 22n];
+    await deposit(appClient, creator, { amount: 100_000n, outputLeaf: 0n });
     await spend(appClient, creator, {
       roots: [await lastRoot(appClient)],
       nullifiers,
@@ -273,7 +283,7 @@ describe("UtxoState e2e", () => {
     const { appClient, creator } = await deployApp();
     await bootstrap(appClient, creator);
 
-    await deposit(appClient, creator, { amount: 100n, outputLeaf: 201n });
+    await deposit(appClient, creator, { amount: 200_000n, outputLeaf: 201n });
     const sealedRoot = await lastRoot(appClient);
     const sealedEpoch = await currentEpoch(appClient);
 
@@ -304,13 +314,13 @@ describe("UtxoState e2e", () => {
     const { appClient, creator } = await deployApp();
     await bootstrap(appClient, creator);
 
-    await deposit(appClient, creator, { amount: 300n, outputLeaf: 301n });
+    await deposit(appClient, creator, { amount: 300_000n, outputLeaf: 301n });
     const firstEpoch = await currentEpoch(appClient);
     const firstRoot = await lastRoot(appClient);
 
     await sealEpoch(appClient, creator);
 
-    await deposit(appClient, creator, { amount: 400n, outputLeaf: 302n });
+    await deposit(appClient, creator, { amount: 400_000n, outputLeaf: 302n });
     const secondEpoch = await currentEpoch(appClient);
     const secondRoot = await lastRoot(appClient);
 
@@ -381,7 +391,7 @@ describe("UtxoState e2e", () => {
     const { appClient, creator } = await deployApp();
     await bootstrap(appClient, creator);
 
-    await deposit(appClient, creator, { amount: 600n, outputLeaf: 601n });
+    await deposit(appClient, creator, { amount: 400_000n, outputLeaf: 601n });
     const sealedRoot = await lastRoot(appClient);
     const sealedEpoch = await currentEpoch(appClient);
     await sealEpoch(appClient, creator);
@@ -474,6 +484,7 @@ describe("UtxoState e2e", () => {
     const { appClient, creator } = await deployApp();
     await bootstrap(appClient, creator);
 
+    await deposit(appClient, creator, { amount: 400_000n, outputLeaf: 74n });
     const recipient = await localnet.generateAccount({ fund: 0n });
     const nullifiers = [71n, 72n];
     const outs = [73n];
@@ -487,7 +498,8 @@ describe("UtxoState e2e", () => {
     });
 
     const state = await appClient.state.global();
-    expect(state.keys.treeIndex).toBe(1n);
+    expect(state.keys.treeIndex).toBe(2n);
+    expect(state.keys.poolLiability).toBe(100_000n);
     expect(await lastRoot(appClient)).not.toBe(0n);
 
     const boxes = await appClient.state.box();
@@ -511,9 +523,10 @@ describe("UtxoState e2e", () => {
     ).rejects.toThrow(/Withdrawal amount must be positive/);
   });
 
-  it("rejects a withdrawal that exceeds the pool balance", async () => {
+  it("rejects a withdrawal that exceeds tracked note liability", async () => {
     const { appClient, creator } = await deployApp();
     await bootstrap(appClient, creator);
+    await deposit(appClient, creator, { amount: 100_000n, outputLeaf: 90n });
     const recipient = await localnet.generateAccount({ fund: 0n });
 
     await expect(
@@ -524,12 +537,91 @@ describe("UtxoState e2e", () => {
         recipient: recipient.address.toString(),
         amount: 100_000_000n,
       }),
-    ).rejects.toThrow(/Insufficient pool balance for withdrawal/);
+    ).rejects.toThrow(/Pool liability underflow/);
+  });
+
+  it("tracks pool liability across spends and withdrawals with change", async () => {
+    const { appClient, creator } = await deployApp();
+    await bootstrap(appClient, creator);
+
+    await deposit(appClient, creator, { amount: 500_000n, outputLeaf: 801n });
+    expect((await appClient.state.global()).keys.poolLiability).toBe(500_000n);
+
+    await spend(appClient, creator, {
+      roots: [await lastRoot(appClient)],
+      fee: 100_000n,
+      nullifiers: [802n],
+      outs: [803n],
+    });
+    expect((await appClient.state.global()).keys.poolLiability).toBe(400_000n);
+
+    const recipient = await localnet.generateAccount({ fund: 0n });
+    await withdraw(appClient, creator, {
+      roots: [await lastRoot(appClient)],
+      fee: 100_000n,
+      nullifiers: [804n],
+      outs: [805n],
+      recipient: recipient.address.toString(),
+      amount: 250_000n,
+    });
+    expect((await appClient.state.global()).keys.poolLiability).toBe(50_000n);
+  });
+
+  it("requires epoch box storage to be funded separately from deposits", async () => {
+    // Fund only enough for the initial tree, then add two 1-ALGO deposits. With
+    // no surplus left, sealing would have to consume note backing to pay for
+    // the epoch box.
+    const { appClient, creator, appAddress } = await deployApp(1_300_000n);
+    await bootstrap(appClient, creator);
+
+    await deposit(appClient, creator, { amount: 1_000_000n, outputLeaf: 701n });
+    await deposit(appClient, creator, { amount: 1_000_000n, outputLeaf: 702n });
+
+    const sealedRoot = await lastRoot(appClient);
+    const sealedEpoch = await currentEpoch(appClient);
+    const beforeFailedSeal = await appClient.state.global();
+
+    await expect(sealEpoch(appClient, creator)).rejects.toThrow(
+      /Epoch storage must be funded separately from deposits/,
+    );
+
+    const afterFailedSeal = await appClient.state.global();
+    expect(afterFailedSeal.keys.epochId).toBe(beforeFailedSeal.keys.epochId);
+    expect(afterFailedSeal.keys.treeIndex).toBe(beforeFailedSeal.keys.treeIndex);
+    expect(afterFailedSeal.keys.poolLiability).toBe(2_000_000n);
+    expect(await lastRoot(appClient)).toBe(sealedRoot);
+
+    // A separate operator top-up covers the epoch box MBR without touching the
+    // deposited principal.
+    await localnet
+      .composer()
+      .addPayment({
+        sender: creator,
+        receiver: appAddress,
+        amount: 500_000n,
+        feePercent: 1,
+      })
+      .execute(localnet.algod);
+
+    await sealEpoch(appClient, creator);
+
+    // The sealed note remains withdrawable after paying for the new storage.
+    const recipient = await localnet.generateAccount({ fund: 0n });
+    await withdraw(appClient, creator, {
+      roots: [sealedRoot],
+      epochs: [sealedEpoch],
+      fee: 100_000n,
+      nullifiers: [703n],
+      outs: [],
+      recipient: recipient.address.toString(),
+      amount: 1_900_000n,
+    });
   });
 
   it("rejects a withdrawal fee that does not cover nullifier box storage", async () => {
     const { appClient, creator } = await deployApp();
     await bootstrap(appClient, creator);
+    await deposit(appClient, creator, { amount: 100_000n, outputLeaf: 100n });
     const recipient = await localnet.generateAccount({ fund: 0n });
 
     await expect(

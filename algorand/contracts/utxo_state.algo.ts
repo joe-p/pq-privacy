@@ -82,6 +82,13 @@ export class UtxoState extends PoseidonBn254RotatingTree {
     this.sealAndRotate();
   }
 
+  /** Reduce tracked note value, rejecting inconsistent accounting. */
+  private reducePoolLiability(amount: uint64): void {
+    const liability = this.poolLiability.value;
+    assert(amount <= liability, "Pool liability underflow");
+    this.poolLiability.value = liability - amount;
+  }
+
   /** Validate one authenticated root per input note. */
   private assertValidRoots(
     utxoRoots: Uint256[],
@@ -130,6 +137,10 @@ export class UtxoState extends PoseidonBn254RotatingTree {
       this.nullifiers(nullifier).create();
     }
 
+    // The spend fee comes out of burned input-note value, so it reduces the
+    // pool's outstanding note liability before any new leaves are appended.
+    this.reducePoolLiability(utxoFees);
+
     for (const out of outs) {
       this.addLeaf(out);
     }
@@ -158,6 +169,7 @@ export class UtxoState extends PoseidonBn254RotatingTree {
       "Deposit payment must be sent to app",
     );
 
+    this.poolLiability.value += payment.amount;
     this.addLeaf(outputLeaf);
   }
 
@@ -189,6 +201,12 @@ export class UtxoState extends PoseidonBn254RotatingTree {
 
       this.nullifiers(nullifier).create();
     }
+
+    // Burned input-note value pays the withdrawal, fee, and change. Reduce the
+    // tracked liability before appending change leaves so an automatic epoch
+    // rotation is checked against the post-withdrawal liability.
+    this.reducePoolLiability(utxoFees);
+    this.reducePoolLiability(withdrawAmount);
 
     for (const out of outs) {
       this.addLeaf(out);
