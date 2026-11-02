@@ -2,11 +2,26 @@
 
 A Cargo workspace containing:
 
-- `circuit/` — a Noir 2-in / 2-out privacy-pool spend circuit.
+- `circuit/` — a Noir workspace with generic spend logic and a 2-in / 2-out entry point.
 - `host/` — a Rust binary that generates a sample witness, proves, verifies, and
   prints the public inputs using ProveKit 1.0.3.
 
 ## Circuit
+
+The circuit is split into a reusable generic spend function and concrete entry
+point packages:
+
+```text
+circuit/
+  Nargo.toml          # Noir workspace
+  spend/              # generic spend<IN, OUT> library
+  spend_2x2/          # 2-in / 2-out entry point
+```
+
+`main` cannot be generic in Noir, so each supported input/output shape gets a
+small wrapper package that fixes the array sizes and public-input layout. Add a
+new package to `circuit/Nargo.toml` and compile it separately to support another
+shape.
 
 Each UTXO is a note commitment:
 
@@ -78,9 +93,9 @@ From the workspace root:
 cargo run --release -p host -- sample-witness
 ```
 
-This writes `circuit/Prover.toml` with two input notes at tree positions 0 and
-1, two unrelated note leaves at positions 2 and 3, and an otherwise empty
-depth-20 tree.
+This writes `circuit/spend_2x2/Prover.toml` with two input notes at tree
+positions 0 and 1, two unrelated note leaves at positions 2 and 3, and an
+otherwise empty depth-20 tree.
 
 The sample spends 40 + 60 and creates outputs of 45 + 50 plus a public fee of 5.
 
@@ -88,13 +103,13 @@ The sample spends 40 + 60 and creates outputs of 45 + 50 plus a public fee of 5.
 
 ```sh
 mkdir -p artifacts
-provekit-cli prepare circuit \
+provekit-cli prepare circuit --package spend_2x2 \
   --pkp artifacts/utxo.pkp \
   --pkv artifacts/utxo.pkv
 ```
 
-This compiles `circuit/` and writes the prover key (`.pkp`) and verifier key
-(`.pkv`).
+This compiles the `spend_2x2` package and writes the prover key (`.pkp`) and
+verifier key (`.pkv`).
 
 ## 3. Prove
 
@@ -107,7 +122,7 @@ or with explicit paths:
 ```sh
 cargo run --release -p host -- prove \
   --prover artifacts/utxo.pkp \
-  --input circuit/Prover.toml \
+  --input circuit/spend_2x2/Prover.toml \
   --out artifacts/utxo-proof.np
 ```
 
@@ -162,7 +177,7 @@ cargo run --release -p host -- public-inputs
 
 ## Witness format
 
-`circuit/Prover.toml` contains the full private witness and the public values.
+`circuit/spend_2x2/Prover.toml` contains the full private witness and the public values.
 The important private fields are:
 
 ```text

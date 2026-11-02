@@ -30,7 +30,7 @@ enum Command {
         #[arg(long, default_value = "artifacts/utxo.pkp")]
         prover: PathBuf,
 
-        #[arg(long, default_value = "circuit/Prover.toml")]
+        #[arg(long, default_value = "circuit/spend_2x2/Prover.toml")]
         input: PathBuf,
 
         #[arg(long, default_value = "artifacts/utxo-proof.np")]
@@ -54,7 +54,7 @@ enum Command {
 
     /// Write the deterministic sample 2-in / 2-out witness.
     SampleWitness {
-        #[arg(long, default_value = "circuit/Prover.toml")]
+        #[arg(long, default_value = "circuit/spend_2x2/Prover.toml")]
         out: PathBuf,
     },
 
@@ -63,7 +63,7 @@ enum Command {
         #[arg(long, default_value = "artifacts/utxo.pkp")]
         prover: PathBuf,
 
-        #[arg(long, default_value = "circuit/Prover.toml")]
+        #[arg(long, default_value = "circuit/spend_2x2/Prover.toml")]
         input: PathBuf,
 
         /// Number of measured proving runs.

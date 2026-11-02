@@ -1,0 +1,8 @@
+[package]
+name = "spend_2x2"
+type = "bin"
+authors = [""]
+compiler_version = ">=0.22.0"
+
+[dependencies]
+spend = { path = "../spend" }
