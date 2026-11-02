@@ -1,49 +1,10 @@
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { ARC56AppClient, Localnet, type ARC56Contract } from "@algosdk/future";
-
-const algorandDir = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "..",
-);
+import { beforeAll, describe, expect, it } from "vitest";
+import { Localnet } from "@algosdk/future";
+import { UtxoStateClient } from "../generated/UtxoStateClient";
 
 const localnet = new Localnet();
 
-let arc56: ARC56Contract;
-let buildDir: string;
-
 beforeAll(async () => {
-  buildDir = mkdtempSync(path.join(tmpdir(), "pq-privacy-arc56-"));
-
-  const puyaTs = path.join(
-    algorandDir,
-    "node_modules",
-    ".bin",
-    process.platform === "win32" ? "puya-ts.cmd" : "puya-ts",
-  );
-
-  execFileSync(
-    puyaTs,
-    [
-      "contracts/utxo_state.algo.ts",
-      "--out-dir",
-      buildDir,
-      "--output-arc56",
-      "--no-output-arc32",
-      "--no-output-teal",
-      "--no-output-source-map",
-    ],
-    { cwd: algorandDir, stdio: "pipe" },
-  );
-
-  arc56 = JSON.parse(
-    readFileSync(path.join(buildDir, "UtxoState.arc56.json"), "utf8"),
-  ) as ARC56Contract;
-
   try {
     await localnet.algod.status().do();
   } catch (error) {
@@ -54,22 +15,16 @@ beforeAll(async () => {
   }
 });
 
-afterAll(() => {
-  if (buildDir) rmSync(buildDir, { recursive: true, force: true });
-});
-
 type DeployedApp = {
   creator: Awaited<ReturnType<typeof localnet.generateAccount>>;
-  appClient: ARC56AppClient;
-  appId: bigint;
-  appAddress: ARC56AppClient["appAddress"];
+  appClient: UtxoStateClient;
+  appAddress: UtxoStateClient["appAddress"];
 };
 
 async function deployApp(): Promise<DeployedApp> {
   const creator = await localnet.generateAccount({ fund: 10_000_000n });
 
-  const { appClient, appId, appAddress } = await ARC56AppClient.bareCreate({
-    arc56,
+  const { appClient, appAddress } = await UtxoStateClient.create.bare({
     algod: localnet.algod,
     sender: creator,
   });
@@ -85,22 +40,18 @@ async function deployApp(): Promise<DeployedApp> {
     })
     .execute(localnet.algod);
 
-  return { creator, appClient, appId, appAddress };
+  return { creator, appClient, appAddress };
 }
 
 async function bootstrap(
-  appClient: ARC56AppClient,
+  appClient: UtxoStateClient,
   creator: DeployedApp["creator"],
 ) {
-  await appClient.methodCall({
-    sender: creator,
-    method: "bootstrapMerkleTree",
-    methodArgs: [],
-  });
+  await appClient.call.bootstrapMerkleTree({ sender: creator });
 }
 
 async function spend(
-  appClient: ARC56AppClient,
+  appClient: UtxoStateClient,
   sender: DeployedApp["creator"],
   params: {
     root: bigint;
@@ -109,20 +60,19 @@ async function spend(
     outs: bigint[];
   },
 ) {
-  return appClient.methodCall({
+  return appClient.call.spend({
     sender,
-    method: "spend",
-    methodArgs: [
-      params.root,
-      params.fee ?? 100_000n,
-      params.nullifiers,
-      params.outs,
-    ],
+    args: {
+      utxoRoot: params.root,
+      utxoFees: params.fee ?? 100_000n,
+      nullifiers: params.nullifiers,
+      outs: params.outs,
+    },
   });
 }
 
 async function deposit(
-  appClient: ARC56AppClient,
+  appClient: UtxoStateClient,
   sender: DeployedApp["creator"],
   params: {
     amount: bigint;
@@ -130,22 +80,21 @@ async function deposit(
     paymentReceiver?: string;
   },
 ) {
-  return appClient.methodCall({
+  return appClient.call.deposit({
     sender,
-    method: "deposit",
-    methodArgs: [
-      {
+    args: {
+      payment: {
         sender,
         receiver: params.paymentReceiver ?? appClient.appAddress,
         amount: params.amount,
       },
-      params.outputLeaf,
-    ],
+      outputLeaf: params.outputLeaf,
+    },
   });
 }
 
 async function withdraw(
-  appClient: ARC56AppClient,
+  appClient: UtxoStateClient,
   sender: DeployedApp["creator"],
   params: {
     root: bigint;
@@ -156,22 +105,21 @@ async function withdraw(
     amount: bigint;
   },
 ) {
-  return appClient.methodCall({
+  return appClient.call.withdraw({
     sender,
-    method: "withdraw",
-    methodArgs: [
-      params.root,
-      params.fee ?? 100_000n,
-      params.nullifiers,
-      params.outs,
-      params.recipient,
-      params.amount,
-    ],
+    args: {
+      utxoRoot: params.root,
+      utxoFees: params.fee ?? 100_000n,
+      nullifiers: params.nullifiers,
+      outs: params.outs,
+      recipient: params.recipient,
+      withdrawAmount: params.amount,
+    },
   });
 }
 
-async function lastRoot(appClient: ARC56AppClient): Promise<bigint> {
-  return appClient.getState.key<bigint>("lastComputedRoot");
+async function lastRoot(appClient: UtxoStateClient): Promise<bigint> {
+  return appClient.state.keys.lastComputedRoot();
 }
 
 describe("UtxoState e2e", () => {
@@ -180,7 +128,7 @@ describe("UtxoState e2e", () => {
 
     await bootstrap(appClient, creator);
 
-    const state = await appClient.getState.global();
+    const state = await appClient.state.global();
     expect(state.keys.treeIndex).toBe(0n);
     expect(state.keys.epochId).toBe(0n);
     expect(state.keys.rootCounter).toBe(1n);
@@ -195,7 +143,7 @@ describe("UtxoState e2e", () => {
       outs: [3n, 4n],
     });
 
-    const after = await appClient.getState.global();
+    const after = await appClient.state.global();
     expect(after.keys.treeIndex).toBe(2n);
     expect(await lastRoot(appClient)).not.toBe(emptyRoot);
   });
@@ -219,12 +167,12 @@ describe("UtxoState e2e", () => {
 
     await spend(appClient, creator, { root: emptyRoot, nullifiers, outs });
 
-    const global = await appClient.getState.global();
+    const global = await appClient.state.global();
     expect(global.keys.treeIndex).toBe(2n);
     expect(global.keys.rootCounter).toBe(3n);
     expect(await lastRoot(appClient)).not.toBe(emptyRoot);
 
-    const boxes = await appClient.getState.box();
+    const boxes = await appClient.state.box();
     const storedNullifiers = boxes.maps.nullifiers.map((entry) => entry.key);
     expect(storedNullifiers).toEqual(expect.arrayContaining([...nullifiers]));
   });
@@ -298,7 +246,7 @@ describe("UtxoState e2e", () => {
     const beforeRoot = await lastRoot(appClient);
     await deposit(appClient, creator, { amount: 100n, outputLeaf: 61n });
 
-    const state = await appClient.getState.global();
+    const state = await appClient.state.global();
     expect(state.keys.treeIndex).toBe(1n);
     expect(await lastRoot(appClient)).not.toBe(beforeRoot);
 
@@ -347,11 +295,11 @@ describe("UtxoState e2e", () => {
       amount: 200_000n,
     });
 
-    const state = await appClient.getState.global();
+    const state = await appClient.state.global();
     expect(state.keys.treeIndex).toBe(1n);
     expect(await lastRoot(appClient)).not.toBe(0n);
 
-    const boxes = await appClient.getState.box();
+    const boxes = await appClient.state.box();
     const storedNullifiers = boxes.maps.nullifiers.map((entry) => entry.key);
     expect(storedNullifiers).toEqual(expect.arrayContaining([...nullifiers]));
   });

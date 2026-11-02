@@ -6,3 +6,4 @@
 node_modules/
 
 /algorand/.artifacts/
+/algorand/generated/

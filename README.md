@@ -358,9 +358,20 @@ pnpm install
 pnpm test:e2e
 ```
 
-The test suite compiles the contract itself, so no separate build step is
-required. To only produce the ARC-56 artifact:
+The test suite compiles the contract and regenerates the typed ARC-56 client
+before running, so no separate build step is required. The generated
+`generated/UtxoStateClient.ts` client is built with the
+[`@algosdk/typed-client-generator`](https://github.com/algorandfoundation/algosdk-future-ts/tree/main/packages/generator)
+(`algosdk-future`) CLI.
+
+To only produce the ARC-56 artifact:
 
 ```sh
 pnpm build:contract
+```
+
+To compile the contract and regenerate the typed client without running tests:
+
+```sh
+pnpm build:client
 ```
