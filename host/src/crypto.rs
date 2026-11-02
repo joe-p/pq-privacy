@@ -1,4 +1,5 @@
 use {
+    crate::avm_poseidon2,
     provekit_common::FieldElement as Fr,
     std::fmt::Write,
     taceo_poseidon2::bn254::{t3, t4},
@@ -23,7 +24,7 @@ pub fn nullifier(spend_secret: Fr, leaf: Fr) -> Fr {
 }
 
 pub fn node(left: Fr, right: Fr) -> Fr {
-    t3::permutation(&[left, right, Fr::from(0)])[0]
+    avm_poseidon2::hash(left, right)
 }
 
 /// Roots of empty subtrees of height 0, 1, ... `DEPTH - 1`.

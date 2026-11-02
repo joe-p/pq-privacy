@@ -1,3 +1,4 @@
+pub mod avm_poseidon2;
 pub mod merkle;
 pub mod note;
 

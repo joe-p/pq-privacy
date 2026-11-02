@@ -1,4 +1,4 @@
-use poseidon2;
+use crate::avm_poseidon2;
 
 pub global DEPTH: u32 = 20;
 
@@ -14,7 +14,7 @@ pub fn root(leaf: Field, path: [Field; DEPTH], index: Field) -> Field {
         } else {
             (current, path[i])
         };
-        current = poseidon2::bn254::permutation::t3([left, right, 0])[0];
+        current = avm_poseidon2::hash(left, right);
     }
 
     current

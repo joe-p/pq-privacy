@@ -1,3 +1,4 @@
+mod avm_poseidon2;
 mod crypto;
 mod witness;
 

@@ -34,6 +34,12 @@ For an input note, `owner_address` belongs to the sender. For an output note, it
 the receiver's address. Spending an input proves knowledge of
 `spend_secret`, which remains a private signal.
 
+Merkle nodes use the AVM `poseidon2 BN254t2` construction so the same roots can
+be computed on-chain: gnark's Poseidon2 width-2 permutation with 6 full and 50
+partial rounds, in Merkle-Damgard mode over 32-byte blocks. The Noir
+implementation lives in `circuit/spend/src/avm_poseidon2.nr`; it is deliberately
+different from the `t3`/`t4` permutations used for notes and nullifiers.
+
 A spend proves all of the following:
 
 1. Both input notes exist in the depth-20 Merkle tree with public `merkle_root`.
