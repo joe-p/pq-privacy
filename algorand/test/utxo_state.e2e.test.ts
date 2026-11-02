@@ -186,6 +186,23 @@ describe("UtxoState e2e", () => {
     expect(await lastRoot(appClient)).not.toBe(emptyRoot);
   });
 
+  it("keeps the empty root unchanged when appending a zero leaf", async () => {
+    const { appClient, creator } = await deployApp();
+
+    await bootstrap(appClient, creator);
+    const emptyRoot = await lastRoot(appClient);
+
+    await spend(appClient, creator, {
+      roots: [emptyRoot],
+      nullifiers: [5n],
+      outs: [0n],
+    });
+
+    const state = await appClient.state.global();
+    expect(state.keys.treeIndex).toBe(1n);
+    expect(await lastRoot(appClient)).toBe(emptyRoot);
+  });
+
   it("rejects bootstrapping an already initialized tree", async () => {
     const { appClient, creator } = await deployApp();
     await bootstrap(appClient, creator);

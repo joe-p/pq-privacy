@@ -47,7 +47,7 @@ export class RotatingMerkleTree extends Contract {
   }
 
   protected bootstrap(): void {
-    ensureBudget(this.hashCost() * TREE_DEPTH);
+    ensureBudget(this.hashCost() * (TREE_DEPTH + 1));
     const tree = new FixedArray<Uint256, typeof TREE_DEPTH>();
 
     tree[0] = new Uint256(0);
@@ -56,20 +56,27 @@ export class RotatingMerkleTree extends Contract {
       tree[i] = this.hash(tree[i - 1], tree[i - 1]);
     }
 
+    // tree[TREE_DEPTH - 1] is the root of a 2^19-leaf tree. A full depth-20
+    // tree needs one more hash above it.
+    const emptyRoot = this.hash(
+      tree[TREE_DEPTH - 1],
+      tree[TREE_DEPTH - 1],
+    );
+
     this.rootCounter.value = 0;
     this.treeIndex.value = 0;
     this.rootCache.create();
     this.zeroHashes.value = clone(tree);
     this.subtree.value = clone(tree);
     this.epochId.value = 0;
-    // The empty tree root
-    this.lastComputedRoot.value = tree[TREE_DEPTH - 1];
-    this.addRoot(tree[TREE_DEPTH - 1]);
+    this.lastComputedRoot.value = emptyRoot;
+    this.addRoot(emptyRoot);
   }
 
   protected addLeaf(leafHash: Uint256): void {
-    // Some extra budget needed for the loop logic opcodes
-    ensureBudget(this.hashCost() * TREE_DEPTH + 700 * 2);
+    // Some extra budget needed for the loop logic opcodes. Rotation adds one
+    // more hash for the new epoch's depth-20 empty root.
+    ensureBudget(this.hashCost() * (TREE_DEPTH + 1) + 700 * 2);
 
     let index = this.treeIndex.value;
 
@@ -109,6 +116,9 @@ export class RotatingMerkleTree extends Contract {
 
   // Seal the current full (or partial) tree as an epoch and reset to a new tree
   protected sealAndRotate(): void {
+    // One extra hash is needed for the depth-20 empty root of the new epoch.
+    ensureBudget(this.hashCost());
+
     // Optional: require at least one leaf in the epoch
     assert(this.treeIndex.value > 0, "nothing to seal");
 
@@ -133,7 +143,10 @@ export class RotatingMerkleTree extends Contract {
     // Optionally clear existing cache by recreating
     this.rootCache.delete();
     this.rootCache.create();
-    const emptyRoot = zeros[TREE_DEPTH - 1];
+    const emptyRoot = this.hash(
+      zeros[TREE_DEPTH - 1],
+      zeros[TREE_DEPTH - 1],
+    );
     this.lastComputedRoot.value = emptyRoot;
     this.addRoot(emptyRoot);
   }
