@@ -149,11 +149,29 @@ export class RotatingMerkleTree extends Contract {
     return false;
   }
 
+  // Validate a root against the epoch it was produced in. Roots from the
+  // current (unsealed) epoch are in the recent-root cache; roots from older
+  // epochs are authenticated by the sealed epoch box that stores that epoch's
+  // final root.
+  protected isValidRootForEpoch(epoch: uint64, root: Uint256): boolean {
+    const currentEpoch = this.epochId.value;
+    if (epoch === currentEpoch) {
+      return this.isValidRoot(root);
+    }
+
+    return epoch < currentEpoch && this.isValidSealedRoot(epoch, root);
+  }
+
   // Validate a sealed epoch final root by epochId
   protected isValidSealedRoot(epochId: uint64, root: Uint256): boolean {
     const epochBoxId: uint64 = epochId / EPOCHS_PER_BOX;
     const index: uint64 = epochId % EPOCHS_PER_BOX;
-    return this.epochBoxes(epochBoxId).value[index] === root;
+    const epochBox = this.epochBoxes(epochBoxId);
+    if (!epochBox.exists) {
+      return false;
+    }
+
+    return epochBox.value[index] === root;
   }
 
   protected addRoot(rootHash: Uint256): void {

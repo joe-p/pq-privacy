@@ -6,15 +6,20 @@ pub use merkle::DEPTH;
 
 use merkle::DEPTH as MERKLE_DEPTH;
 
-// Validate the private input notes against the public Merkle root and
+// Validate the private input notes against their public Merkle roots and
 // nullifiers, returning the total input value.
+//
+// Each input has its own root so a transaction can combine notes that were
+// committed in different tree epochs. Inputs from the same epoch normally use
+// the same root, but the circuit only requires each note to be included in the
+// root supplied for that input.
 fn check_inputs<let IN: u32>(
     in_spend_secret: [Field; IN],
     in_amount: [u64; IN],
     in_blinding: [Field; IN],
     in_path: [[Field; MERKLE_DEPTH]; IN],
     in_index: [Field; IN],
-    merkle_root: Field,
+    merkle_roots: [Field; IN],
     nullifiers: [Field; IN],
 ) -> Field {
     let mut in_total: Field = 0;
@@ -23,7 +28,7 @@ fn check_inputs<let IN: u32>(
         let owner_address = crate::note::owner_address(in_spend_secret[i]);
         let leaf = crate::note::note_leaf(owner_address, in_amount[i] as Field, in_blinding[i]);
         assert(
-            crate::merkle::root(leaf, in_path[i], in_index[i]) == merkle_root,
+            crate::merkle::root(leaf, in_path[i], in_index[i]) == merkle_roots[i],
             "input is not in the Merkle tree",
         );
         assert(
@@ -74,7 +79,7 @@ fn check_outputs<let OUT: u32>(
 // A privacy-pool spend with `IN` inputs and `OUT` outputs.
 //
 // Private inputs describe the notes being spent and the notes being created.
-// Public inputs are the current Merkle root, the input nullifiers, the output
+// Public inputs are one Merkle root per input, the input nullifiers, the output
 // note commitments, and the public fee.
 //
 // Value conservation is:
@@ -99,7 +104,7 @@ pub fn spend<let IN: u32, let OUT: u32>(
     out_amount: [u64; OUT],
     out_blinding: [Field; OUT],
     // Public transaction data.
-    merkle_root: Field,
+    merkle_roots: [Field; IN],
     nullifiers: [Field; IN],
     output_leaves: [Field; OUT],
     fee: u64,
@@ -110,7 +115,7 @@ pub fn spend<let IN: u32, let OUT: u32>(
         in_blinding,
         in_path,
         in_index,
-        merkle_root,
+        merkle_roots,
         nullifiers,
     );
     let out_total = check_outputs(
@@ -175,7 +180,7 @@ pub fn withdraw<let IN: u32, let OUT: u32>(
     out_amount: [u64; OUT],
     out_blinding: [Field; OUT],
     // Public transaction data.
-    merkle_root: Field,
+    merkle_roots: [Field; IN],
     nullifiers: [Field; IN],
     output_leaves: [Field; OUT],
     withdraw_recipient: [u64; 4],
@@ -190,7 +195,7 @@ pub fn withdraw<let IN: u32, let OUT: u32>(
         in_blinding,
         in_path,
         in_index,
-        merkle_root,
+        merkle_roots,
         nullifiers,
     );
     let out_total = check_outputs(

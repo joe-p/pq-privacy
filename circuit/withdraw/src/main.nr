@@ -17,7 +17,7 @@ fn main(
     out_amount: u64,
     out_blinding: Field,
     // Public transaction data.
-    merkle_root: pub Field,
+    merkle_roots: pub [Field; 2],
     nullifiers: pub [Field; 2],
     output_leaf: pub Field,
     withdraw_recipient: pub [u64; 4],
@@ -33,7 +33,7 @@ fn main(
         [out_receiver_address],
         [out_amount],
         [out_blinding],
-        merkle_root,
+        merkle_roots,
         nullifiers,
         [output_leaf],
         withdraw_recipient,

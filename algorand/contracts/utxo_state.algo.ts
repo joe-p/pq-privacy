@@ -70,13 +70,58 @@ export class UtxoState extends PoseidonBn254RotatingTree {
     );
   }
 
+  /**
+   * Seal the current tree as an epoch and start a fresh tree.
+   *
+   * Notes in the sealed epoch remain spendable by proving against that epoch's
+   * final root. This normally happens automatically when the tree fills, but
+   * exposing it lets operators and tests seal a partial epoch.
+   */
+  sealEpoch() {
+    this.assertSender();
+    this.sealAndRotate();
+  }
+
+  /** Validate one authenticated root per input note. */
+  private assertValidRoots(
+    utxoRoots: Uint256[],
+    utxoEpochs: uint64[],
+    inputCount: uint64,
+  ) {
+    assert(
+      utxoRoots.length === inputCount,
+      "Root count must match nullifier count",
+    );
+    assert(
+      utxoEpochs.length === inputCount,
+      "Epoch count must match nullifier count",
+    );
+
+    for (let i: uint64 = 0; i < inputCount; i++) {
+      assert(
+        this.isValidRootForEpoch(utxoEpochs[i], utxoRoots[i]),
+        "Invalid UTXO root",
+      );
+    }
+  }
+
+  /**
+   * Spend input notes and append output notes.
+   *
+   * Each input supplies the Merkle root it was proven against and the epoch
+   * that root belongs to. Inputs may come from different epochs, which lets a
+   * transaction combine notes created before and after a tree rotation.
+   */
   spend(
-    utxoRoot: Uint256,
+    utxoRoots: Uint256[],
+    utxoEpochs: uint64[],
     utxoFees: uint64,
     nullifiers: Uint256[],
     outs: Uint256[],
   ) {
     this.assertSender();
+    this.assertValidRoots(utxoRoots, utxoEpochs, nullifiers.length);
+
     const preMBR = Global.currentApplicationAddress.minBalance;
 
     for (const nullifier of nullifiers) {
@@ -84,8 +129,6 @@ export class UtxoState extends PoseidonBn254RotatingTree {
 
       this.nullifiers(nullifier).create();
     }
-
-    assert(this.isValidRoot(utxoRoot), "Invalid UTXO root");
 
     for (const out of outs) {
       this.addLeaf(out);
@@ -122,12 +165,13 @@ export class UtxoState extends PoseidonBn254RotatingTree {
    * Spend input notes, append optional change notes, and pay a public recipient.
    *
    * The creator calls this after validating a withdrawal proof whose public
-   * inputs include `utxoRoot`, `nullifiers`, change `outs`, `recipient`, and
-   * `withdrawAmount`. The inner payment is atomic with the nullifier and tree
-   * updates.
+   * inputs include one `utxoRoot` per input, `nullifiers`, change `outs`,
+   * `recipient`, and `withdrawAmount`. The inner payment is atomic with the
+   * nullifier and tree updates.
    */
   withdraw(
-    utxoRoot: Uint256,
+    utxoRoots: Uint256[],
+    utxoEpochs: uint64[],
     utxoFees: uint64,
     nullifiers: Uint256[],
     outs: Uint256[],
@@ -136,6 +180,7 @@ export class UtxoState extends PoseidonBn254RotatingTree {
   ) {
     this.assertSender();
     assert(withdrawAmount > 0, "Withdrawal amount must be positive");
+    this.assertValidRoots(utxoRoots, utxoEpochs, nullifiers.length);
 
     const preMBR = Global.currentApplicationAddress.minBalance;
 
@@ -144,8 +189,6 @@ export class UtxoState extends PoseidonBn254RotatingTree {
 
       this.nullifiers(nullifier).create();
     }
-
-    assert(this.isValidRoot(utxoRoot), "Invalid UTXO root");
 
     for (const out of outs) {
       this.addLeaf(out);

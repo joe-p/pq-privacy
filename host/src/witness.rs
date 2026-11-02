@@ -45,6 +45,8 @@ pub fn sample_witness_toml() -> String {
     let root = merkle_root(&levels);
 
     let in_paths = in_index.map(|index| merkle_path(&levels, index));
+    // Both sample inputs live in the same tree epoch, so they share a root.
+    let in_roots = [root; 2];
     let nullifiers = [
         nullifier(in_spend_secret[0], in_leaves[0]),
         nullifier(in_spend_secret[1], in_leaves[1]),
@@ -116,7 +118,7 @@ pub fn sample_witness_toml() -> String {
     .unwrap();
     writeln!(toml, "out_amount = {}", format_u64_array(&out_amount)).unwrap();
     writeln!(toml, "out_blinding = {}", format_field_array(&out_blinding)).unwrap();
-    writeln!(toml, "merkle_root = {}", format_field(root)).unwrap();
+    writeln!(toml, "merkle_roots = {}", format_field_array(&in_roots)).unwrap();
     writeln!(toml, "nullifiers = {}", format_field_array(&nullifiers)).unwrap();
     writeln!(
         toml,
@@ -192,6 +194,8 @@ pub fn sample_withdraw_witness_toml() -> String {
     let levels = merkle_levels(&leaves);
     let root = merkle_root(&levels);
     let in_paths = in_index.map(|index| merkle_path(&levels, index));
+    // Both sample inputs live in the same tree epoch, so they share a root.
+    let in_roots = [root; 2];
     let nullifiers = [
         nullifier(in_spend_secret[0], in_leaves[0]),
         nullifier(in_spend_secret[1], in_leaves[1]),
@@ -258,7 +262,7 @@ pub fn sample_withdraw_witness_toml() -> String {
     .unwrap();
     writeln!(toml, "out_amount = {change_amount}").unwrap();
     writeln!(toml, "out_blinding = {}", format_field(out_blinding)).unwrap();
-    writeln!(toml, "merkle_root = {}", format_field(root)).unwrap();
+    writeln!(toml, "merkle_roots = {}", format_field_array(&in_roots)).unwrap();
     writeln!(toml, "nullifiers = {}", format_field_array(&nullifiers)).unwrap();
     writeln!(toml, "output_leaf = {}", format_field(output_leaf)).unwrap();
     writeln!(
@@ -307,7 +311,7 @@ mod tests {
             "out_receiver_address",
             "out_amount",
             "out_blinding",
-            "merkle_root",
+            "merkle_roots",
             "nullifiers",
             "output_leaves",
             "fee",
@@ -342,7 +346,7 @@ mod tests {
             "out_receiver_address",
             "out_amount",
             "out_blinding",
-            "merkle_root",
+            "merkle_roots",
             "nullifiers",
             "output_leaf",
             "withdraw_recipient",

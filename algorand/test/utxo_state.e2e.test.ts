@@ -50,20 +50,49 @@ async function bootstrap(
   await appClient.call.bootstrapMerkleTree({ sender: creator });
 }
 
+async function currentEpoch(appClient: UtxoStateClient): Promise<bigint> {
+  const state = await appClient.state.global();
+  return state.keys.epochId ?? 0n;
+}
+
+async function defaultEpochs(
+  appClient: UtxoStateClient,
+  count: number,
+): Promise<bigint[]> {
+  const epoch = await currentEpoch(appClient);
+  return Array.from({ length: count }, () => epoch);
+}
+
+async function sealEpoch(
+  appClient: UtxoStateClient,
+  sender: DeployedApp["creator"],
+) {
+  return appClient.call.sealEpoch({ sender });
+}
+
 async function spend(
   appClient: UtxoStateClient,
   sender: DeployedApp["creator"],
   params: {
-    root: bigint;
+    roots: bigint[];
+    epochs?: bigint[];
     fee?: bigint;
     nullifiers: bigint[];
     outs: bigint[];
   },
 ) {
+  const roots =
+    params.roots.length === 1 && params.nullifiers.length > 1
+      ? Array.from({ length: params.nullifiers.length }, () => params.roots[0])
+      : params.roots;
+  const epochs =
+    params.epochs ?? (await defaultEpochs(appClient, params.nullifiers.length));
+
   return appClient.call.spend({
     sender,
     args: {
-      utxoRoot: params.root,
+      utxoRoots: roots,
+      utxoEpochs: epochs,
       utxoFees: params.fee ?? 100_000n,
       nullifiers: params.nullifiers,
       outs: params.outs,
@@ -97,7 +126,8 @@ async function withdraw(
   appClient: UtxoStateClient,
   sender: DeployedApp["creator"],
   params: {
-    root: bigint;
+    roots: bigint[];
+    epochs?: bigint[];
     fee?: bigint;
     nullifiers: bigint[];
     outs: bigint[];
@@ -105,10 +135,18 @@ async function withdraw(
     amount: bigint;
   },
 ) {
+  const roots =
+    params.roots.length === 1 && params.nullifiers.length > 1
+      ? Array.from({ length: params.nullifiers.length }, () => params.roots[0])
+      : params.roots;
+  const epochs =
+    params.epochs ?? (await defaultEpochs(appClient, params.nullifiers.length));
+
   return appClient.call.withdraw({
     sender,
     args: {
-      utxoRoot: params.root,
+      utxoRoots: roots,
+      utxoEpochs: epochs,
       utxoFees: params.fee ?? 100_000n,
       nullifiers: params.nullifiers,
       outs: params.outs,
@@ -138,7 +176,7 @@ describe("UtxoState e2e", () => {
 
     // The empty root must be spendable immediately after bootstrap.
     await spend(appClient, creator, {
-      root: emptyRoot,
+      roots: [emptyRoot],
       nullifiers: [1n, 2n],
       outs: [3n, 4n],
     });
@@ -165,7 +203,11 @@ describe("UtxoState e2e", () => {
     const nullifiers = [11n, 12n];
     const outs = [13n, 14n];
 
-    await spend(appClient, creator, { root: emptyRoot, nullifiers, outs });
+    await spend(appClient, creator, {
+      roots: [emptyRoot],
+      nullifiers,
+      outs,
+    });
 
     const global = await appClient.state.global();
     expect(global.keys.treeIndex).toBe(2n);
@@ -183,14 +225,14 @@ describe("UtxoState e2e", () => {
 
     const nullifiers = [21n, 22n];
     await spend(appClient, creator, {
-      root: await lastRoot(appClient),
+      roots: [await lastRoot(appClient)],
       nullifiers,
       outs: [23n, 24n],
     });
 
     await expect(
       spend(appClient, creator, {
-        root: await lastRoot(appClient),
+        roots: [await lastRoot(appClient)],
         nullifiers,
         outs: [25n, 26n],
       }),
@@ -203,11 +245,143 @@ describe("UtxoState e2e", () => {
 
     await expect(
       spend(appClient, creator, {
-        root: 123_456_789n,
+        roots: [123_456_789n],
         nullifiers: [31n, 32n],
         outs: [33n, 34n],
       }),
     ).rejects.toThrow(/Invalid UTXO root/);
+  });
+
+  it("accepts a sealed epoch root after rotation", async () => {
+    const { appClient, creator } = await deployApp();
+    await bootstrap(appClient, creator);
+
+    await deposit(appClient, creator, { amount: 100n, outputLeaf: 201n });
+    const sealedRoot = await lastRoot(appClient);
+    const sealedEpoch = await currentEpoch(appClient);
+
+    await sealEpoch(appClient, creator);
+
+    const afterSeal = await appClient.state.global();
+    expect(afterSeal.keys.epochId).toBe(sealedEpoch + 1n);
+    expect(afterSeal.keys.treeIndex).toBe(0n);
+
+    // Rotation clears the recent-root cache, so this root can only be accepted
+    // through the sealed epoch box.
+    const boxes = await appClient.state.box();
+    expect(boxes.keys.rootCache).not.toContain(sealedRoot);
+
+    await spend(appClient, creator, {
+      roots: [sealedRoot],
+      epochs: [sealedEpoch],
+      nullifiers: [202n],
+      outs: [203n],
+    });
+
+    const stored = await appClient.state.box();
+    const storedNullifiers = stored.maps.nullifiers.map((entry) => entry.key);
+    expect(storedNullifiers).toEqual(expect.arrayContaining([202n]));
+  });
+
+  it("spends notes from different epochs with one root per input", async () => {
+    const { appClient, creator } = await deployApp();
+    await bootstrap(appClient, creator);
+
+    await deposit(appClient, creator, { amount: 300n, outputLeaf: 301n });
+    const firstEpoch = await currentEpoch(appClient);
+    const firstRoot = await lastRoot(appClient);
+
+    await sealEpoch(appClient, creator);
+
+    await deposit(appClient, creator, { amount: 400n, outputLeaf: 302n });
+    const secondEpoch = await currentEpoch(appClient);
+    const secondRoot = await lastRoot(appClient);
+
+    expect(firstEpoch).not.toBe(secondEpoch);
+    expect(firstRoot).not.toBe(secondRoot);
+
+    await spend(appClient, creator, {
+      roots: [firstRoot, secondRoot],
+      epochs: [firstEpoch, secondEpoch],
+      nullifiers: [303n, 304n],
+      outs: [305n, 306n],
+    });
+
+    const state = await appClient.state.global();
+    expect(state.keys.treeIndex).toBe(3n);
+
+    const boxes = await appClient.state.box();
+    const storedNullifiers = boxes.maps.nullifiers.map((entry) => entry.key);
+    expect(storedNullifiers).toEqual(expect.arrayContaining([303n, 304n]));
+  });
+
+  it("rejects a sealed root presented with the wrong epoch", async () => {
+    const { appClient, creator } = await deployApp();
+    await bootstrap(appClient, creator);
+
+    await deposit(appClient, creator, { amount: 500n, outputLeaf: 401n });
+    const sealedRoot = await lastRoot(appClient);
+    const sealedEpoch = await currentEpoch(appClient);
+
+    await sealEpoch(appClient, creator);
+
+    // The root is sealed under the previous epoch, not the current one.
+    await expect(
+      spend(appClient, creator, {
+        roots: [sealedRoot],
+        epochs: [sealedEpoch + 1n],
+        nullifiers: [402n],
+        outs: [403n],
+      }),
+    ).rejects.toThrow(/Invalid UTXO root/);
+  });
+
+  it("rejects mismatched root and epoch counts", async () => {
+    const { appClient, creator } = await deployApp();
+    await bootstrap(appClient, creator);
+    const root = await lastRoot(appClient);
+
+    await expect(
+      spend(appClient, creator, {
+        roots: [root],
+        epochs: [0n, 0n],
+        nullifiers: [501n],
+        outs: [502n],
+      }),
+    ).rejects.toThrow(/Epoch count must match nullifier count/);
+
+    await expect(
+      spend(appClient, creator, {
+        roots: [root, root],
+        epochs: [0n, 0n],
+        nullifiers: [503n],
+        outs: [504n],
+      }),
+    ).rejects.toThrow(/Root count must match nullifier count/);
+  });
+
+  it("withdraws from a sealed epoch root after rotation", async () => {
+    const { appClient, creator } = await deployApp();
+    await bootstrap(appClient, creator);
+
+    await deposit(appClient, creator, { amount: 600n, outputLeaf: 601n });
+    const sealedRoot = await lastRoot(appClient);
+    const sealedEpoch = await currentEpoch(appClient);
+    await sealEpoch(appClient, creator);
+
+    const recipient = await localnet.generateAccount({ fund: 0n });
+    await withdraw(appClient, creator, {
+      roots: [sealedRoot],
+      epochs: [sealedEpoch],
+      nullifiers: [602n],
+      outs: [603n],
+      recipient: recipient.address.toString(),
+      amount: 200_000n,
+    });
+
+    const boxes = await appClient.state.box();
+    const storedNullifiers = boxes.maps.nullifiers.map((entry) => entry.key);
+    expect(storedNullifiers).toEqual(expect.arrayContaining([602n]));
   });
 
   it("rejects spends from an account other than the creator", async () => {
@@ -218,7 +392,7 @@ describe("UtxoState e2e", () => {
 
     await expect(
       spend(appClient, other, {
-        root: await lastRoot(appClient),
+        roots: [await lastRoot(appClient)],
         nullifiers: [41n, 42n],
         outs: [43n, 44n],
       }),
@@ -231,7 +405,7 @@ describe("UtxoState e2e", () => {
 
     await expect(
       spend(appClient, creator, {
-        root: await lastRoot(appClient),
+        roots: [await lastRoot(appClient)],
         fee: 0n,
         nullifiers: [51n, 52n],
         outs: [53n, 54n],
@@ -288,7 +462,7 @@ describe("UtxoState e2e", () => {
     const outs = [73n];
 
     await withdraw(appClient, creator, {
-      root: await lastRoot(appClient),
+      roots: [await lastRoot(appClient)],
       nullifiers,
       outs,
       recipient: recipient.address.toString(),
@@ -311,7 +485,7 @@ describe("UtxoState e2e", () => {
 
     await expect(
       withdraw(appClient, creator, {
-        root: await lastRoot(appClient),
+        roots: [await lastRoot(appClient)],
         nullifiers: [81n, 82n],
         outs: [83n],
         recipient: recipient.address.toString(),
@@ -327,7 +501,7 @@ describe("UtxoState e2e", () => {
 
     await expect(
       withdraw(appClient, creator, {
-        root: await lastRoot(appClient),
+        roots: [await lastRoot(appClient)],
         nullifiers: [91n, 92n],
         outs: [93n],
         recipient: recipient.address.toString(),
@@ -343,7 +517,7 @@ describe("UtxoState e2e", () => {
 
     await expect(
       withdraw(appClient, creator, {
-        root: await lastRoot(appClient),
+        roots: [await lastRoot(appClient)],
         fee: 0n,
         nullifiers: [101n, 102n],
         outs: [103n],

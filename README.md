@@ -48,7 +48,9 @@ different from the `t3`/`t4` permutations used for notes and nullifiers.
 
 A spend proves all of the following:
 
-1. Both input notes exist in the depth-20 Merkle tree with public `merkle_root`.
+1. Each input note exists in the depth-20 Merkle tree at its public
+   `merkle_roots[i]`. Inputs may use different roots, so notes created in
+   different tree epochs can be spent together.
 2. The prover knows the owner secret for each input note.
 3. The two public `nullifiers` are correctly derived:
    ```text
@@ -66,7 +68,8 @@ A spend proves all of the following:
 Public inputs are, in order:
 
 ```text
-merkle_root
+merkle_roots[0]
+merkle_roots[1]
 nullifiers[0]
 nullifiers[1]
 output_leaves[0]
@@ -116,7 +119,8 @@ big-endian `u64` limbs, which binds the payout destination to the proof.
 Public inputs are, in order:
 
 ```text
-merkle_root
+merkle_roots[0]
+merkle_roots[1]
 nullifiers[0]
 nullifiers[1]
 output_leaf
@@ -286,11 +290,14 @@ out_blinding[2]           output note blindings
 The public fields are:
 
 ```text
-merkle_root
+merkle_roots[2]
 nullifiers[2]
 output_leaves[2]
 fee
 ```
+
+`merkle_roots[i]` is the root the `i`-th input was proven against. The two
+roots may differ when the inputs come from different tree epochs.
 
 `circuit/deposit/Prover.toml` contains the private
 `out_receiver_address`, `out_amount`, and `out_blinding`, plus the public
@@ -311,21 +318,32 @@ The Algorand contract in `algorand/contracts/utxo_state.algo.ts` exposes:
 
 ```text
 deposit(payment, outputLeaf)
-spend(utxoRoot, utxoFees, nullifiers, outs)
-withdraw(utxoRoot, utxoFees, nullifiers, outs, recipient, withdrawAmount)
+sealEpoch()
+spend(utxoRoots, utxoEpochs, utxoFees, nullifiers, outs)
+withdraw(utxoRoots, utxoEpochs, utxoFees, nullifiers, outs, recipient, withdrawAmount)
 ```
 
-All three methods require the creator (the verifier/relayer account) as sender.
-The contract does not verify zk proofs on-chain; the creator validates the proof
+All methods require the creator (the verifier/relayer account) as sender. The
+contract does not verify zk proofs on-chain; the creator validates the proof
 first and then submits only the verified public inputs.
 
 - `deposit` reads the deposit amount from the grouped payment, checks that the payment goes to the app, then appends the deposit commitment to the tree.
-- `spend` records nullifiers and appends output commitments.
-- `withdraw` records nullifiers, appends change commitments, checks that the app
-  retains its box minimum balance, and pays `withdrawAmount` to `recipient` with
-  an inner payment.
+- `sealEpoch` seals the current tree as an epoch and starts a fresh tree. It is
+  normally triggered automatically when the tree fills, but the creator can also
+  seal a partial epoch.
+- `spend` validates one authenticated root and epoch per input, records
+  nullifiers, and appends output commitments. Because each input carries its own
+  root, a single spend can combine notes from different epochs.
+- `withdraw` validates one authenticated root and epoch per input, records
+  nullifiers, appends change commitments, checks that the app retains its box
+  minimum balance, and pays `withdrawAmount` to `recipient` with an inner
+  payment.
 - `spend` and `withdraw` use the public fee to cover nullifier box MBR, then pass
   any excess to the existing grouped fee-coverage helper.
+
+Roots from the current epoch are checked against the recent-root cache. Roots
+from older epochs are checked against the final root stored in that epoch's box,
+so rotating the tree never makes unspent notes unspendable.
 
 ## Notes
 
