@@ -49,9 +49,18 @@ export class UtxoState extends PoseidonBn254RotatingTree {
       // This is especially important since we always send Global.minBalance
       // This is also important for the future when fees may be refundable
       feePayment.closeRemainderTo === Global.currentApplicationAddress
-      // NOTE: We don't do any fee amount checks here since the fees may be partially covered by
-      // some other txn in the group
     ) {
+      // The coverage amount is the part of the spend fee left after paying for
+      // nullifier storage. It must also cover the network fee paid by the
+      // closing payment; otherwise the app would silently make up the
+      // difference from funds backing outstanding notes. The fee may be
+      // partially covered by another transaction in the group, in which case
+      // feePayment.fee is lower and this bound is still correct.
+      assert(
+        feePayment.fee <= coverageAmount,
+        "Coverage does not cover network fee",
+      );
+
       itxn
         .payment({
           receiver: Txn.sender,
@@ -243,10 +252,11 @@ export class UtxoState extends PoseidonBn254RotatingTree {
     assert(utxoFees >= nullifierMbr, "Fees do not cover storage cost");
 
     // The app account backs every outstanding note. Never let a withdrawal take
-    // it below the minimum balance required by its boxes.
+    // it below the minimum balance required by its boxes or below the value of
+    // the notes that remain outstanding after this withdrawal.
     const appBalance = Global.currentApplicationAddress.balance;
     assert(
-      appBalance >= postMBR + withdrawAmount,
+      appBalance >= postMBR + this.poolLiability.value + withdrawAmount,
       "Insufficient pool balance for withdrawal",
     );
 

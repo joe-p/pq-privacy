@@ -151,7 +151,7 @@ async function spend(
         args: {
           utxoRoots: roots,
           utxoEpochs: epochs,
-          utxoFees: params.fee ?? 100_000n,
+          utxoFees: params.fee ?? 200_000n,
           nullifiers: params.nullifiers,
           outs: params.outs,
         },
@@ -241,7 +241,7 @@ async function withdraw(
         args: {
           utxoRoots: roots,
           utxoEpochs: epochs,
-          utxoFees: params.fee ?? 100_000n,
+          utxoFees: params.fee ?? 200_000n,
           nullifiers: params.nullifiers,
           outs: params.outs,
           recipient: params.recipient,
@@ -280,7 +280,7 @@ describe("UtxoState e2e", () => {
     // Fund the spend fee with a real note, then spend against the empty root
     // that is still present in the recent-root cache.
     await deposit(appClient, creator, sender, {
-      amount: 100_000n,
+      amount: 200_000n,
       outputLeaf: 0n,
     });
 
@@ -310,7 +310,7 @@ describe("UtxoState e2e", () => {
     const emptyRoot = await lastRoot(appClient);
 
     await deposit(appClient, creator, sender, {
-      amount: 100_000n,
+      amount: 200_000n,
       outputLeaf: 0n,
     });
     await spend(appClient, sender, {
@@ -343,7 +343,7 @@ describe("UtxoState e2e", () => {
     const outs = [13n, 14n];
 
     await deposit(appClient, creator, sender, {
-      amount: 100_000n,
+      amount: 200_000n,
       outputLeaf: 0n,
     });
     await spend(appClient, sender, {
@@ -369,7 +369,7 @@ describe("UtxoState e2e", () => {
 
     const nullifiers = [21n, 22n];
     await deposit(appClient, creator, sender, {
-      amount: 100_000n,
+      amount: 200_000n,
       outputLeaf: 0n,
     });
     await spend(appClient, sender, {
@@ -597,6 +597,42 @@ describe("UtxoState e2e", () => {
     ).rejects.toThrow(/Fees do not cover storage cost/);
   });
 
+  it("rejects fee coverage that does not cover the network fee", async () => {
+    const { appClient, creator, sender, appAddress } = await deployApp();
+    await bootstrap(appClient, creator);
+
+    await deposit(appClient, creator, sender, {
+      amount: 300_000n,
+      outputLeaf: 55n,
+    });
+
+    // Measure the storage cost of two nullifier boxes from a valid spend, then
+    // leave only 1 µALGO above that cost as fee coverage on the next spend.
+    const accountBefore = await localnet.algod
+      .accountInformation(appAddress.toString())
+      .do();
+    await spend(appClient, sender, {
+      roots: [await lastRoot(appClient)],
+      fee: 200_000n,
+      nullifiers: [56n, 57n],
+      outs: [58n, 59n],
+    });
+    const accountAfter = await localnet.algod
+      .accountInformation(appAddress.toString())
+      .do();
+    const nullifierMbr = accountAfter.minBalance - accountBefore.minBalance;
+    expect(nullifierMbr).toBeGreaterThan(0n);
+
+    await expect(
+      spend(appClient, sender, {
+        roots: [await lastRoot(appClient)],
+        fee: nullifierMbr + 1n,
+        nullifiers: [551n, 552n],
+        outs: [553n, 554n],
+      }),
+    ).rejects.toThrow(/Coverage does not cover network fee/);
+  });
+
   it("appends a deposit note and only accepts deposits from the authorized sender", async () => {
     const { appClient, creator, sender } = await deployApp();
     await bootstrap(appClient, creator);
@@ -655,7 +691,7 @@ describe("UtxoState e2e", () => {
     await bootstrap(appClient, creator);
 
     await deposit(appClient, creator, sender, {
-      amount: 400_000n,
+      amount: 500_000n,
       outputLeaf: 74n,
     });
     const recipient = await localnet.generateAccount({ fund: 0n });
@@ -721,29 +757,31 @@ describe("UtxoState e2e", () => {
     await bootstrap(appClient, creator);
 
     await deposit(appClient, creator, sender, {
-      amount: 500_000n,
+      amount: 1_000_000n,
       outputLeaf: 801n,
     });
-    expect((await appClient.state.global()).keys.poolLiability).toBe(500_000n);
+    expect((await appClient.state.global()).keys.poolLiability).toBe(
+      1_000_000n,
+    );
 
     await spend(appClient, sender, {
       roots: [await lastRoot(appClient)],
-      fee: 100_000n,
+      fee: 200_000n,
       nullifiers: [802n],
       outs: [803n],
     });
-    expect((await appClient.state.global()).keys.poolLiability).toBe(400_000n);
+    expect((await appClient.state.global()).keys.poolLiability).toBe(800_000n);
 
     const recipient = await localnet.generateAccount({ fund: 0n });
     await withdraw(appClient, sender, {
       roots: [await lastRoot(appClient)],
-      fee: 100_000n,
+      fee: 200_000n,
       nullifiers: [804n],
       outs: [805n],
       recipient: recipient.address.toString(),
       amount: 250_000n,
     });
-    expect((await appClient.state.global()).keys.poolLiability).toBe(50_000n);
+    expect((await appClient.state.global()).keys.poolLiability).toBe(350_000n);
   });
 
   it("requires epoch box storage to be funded separately from deposits", async () => {
@@ -798,11 +836,11 @@ describe("UtxoState e2e", () => {
     await withdraw(appClient, sender, {
       roots: [sealedRoot],
       epochs: [sealedEpoch],
-      fee: 100_000n,
+      fee: 200_000n,
       nullifiers: [703n],
       outs: [],
       recipient: recipient.address.toString(),
-      amount: 1_900_000n,
+      amount: 1_800_000n,
     });
   });
 
