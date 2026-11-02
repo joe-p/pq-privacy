@@ -111,6 +111,35 @@ cargo run --release -p host -- prove \
   --out artifacts/utxo-proof.np
 ```
 
+### Benchmarking proving time
+
+Use the built-in `bench` subcommand to run the prover repeatedly and report
+min/median/mean/max wall-clock time:
+
+```sh
+cargo run --release -p host -- bench --runs 5 --warmup 1
+```
+
+The timed region covers TOML parsing, witness generation, and proving. Loading
+the prover key is deliberately outside the timed region.
+
+For single-CPU timing, force one Rayon worker and pin the process to one core:
+
+```sh
+taskset -c 3 cargo run --release -p host -- bench --runs 5 --warmup 1 --threads 1
+```
+
+`--threads 1` limits ProveKit's Rayon worker pool; `taskset -c 3` additionally
+prevents the process from migrating across CPUs. Omit `taskset` if it is not
+available on your platform.
+
+For a quick external measurement you can also use `hyperfine`:
+
+```sh
+hyperfine --warmup 1 --runs 5 \
+  'cargo run --release -p host -- prove'
+```
+
 ## 4. Verify
 
 ```sh

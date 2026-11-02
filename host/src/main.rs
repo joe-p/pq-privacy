@@ -2,7 +2,7 @@ mod crypto;
 mod witness;
 
 use {
-    anyhow::{Context, Result},
+    anyhow::{bail, Context, Result},
     clap::{Parser, Subcommand},
     provekit_common::{
         file::{read, write},
@@ -10,7 +10,10 @@ use {
     },
     provekit_prover::Prove,
     provekit_verifier::Verify,
-    std::path::PathBuf,
+    std::{
+        path::PathBuf,
+        time::{Duration, Instant},
+    },
 };
 
 #[derive(Parser)]
@@ -54,6 +57,27 @@ enum Command {
         #[arg(long, default_value = "circuit/Prover.toml")]
         out: PathBuf,
     },
+
+    /// Benchmark witness generation and proving time.
+    Bench {
+        #[arg(long, default_value = "artifacts/utxo.pkp")]
+        prover: PathBuf,
+
+        #[arg(long, default_value = "circuit/Prover.toml")]
+        input: PathBuf,
+
+        /// Number of measured proving runs.
+        #[arg(long, default_value_t = 3)]
+        runs: usize,
+
+        /// Number of unmeasured warm-up proving runs.
+        #[arg(long, default_value_t = 1)]
+        warmup: usize,
+
+        /// Number of Rayon worker threads to use (for example, 1 for single-CPU timing).
+        #[arg(long)]
+        threads: Option<usize>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -96,7 +120,99 @@ fn main() -> Result<()> {
                 .with_context(|| format!("writing witness to {}", out.display()))?;
             println!("sample witness written to {}", out.display());
         }
+        Command::Bench {
+            prover,
+            input,
+            runs,
+            warmup,
+            threads,
+        } => bench(&prover, &input, runs, warmup, threads)?,
     }
+
+    Ok(())
+}
+
+fn bench(
+    prover_path: &std::path::Path,
+    input: &std::path::Path,
+    runs: usize,
+    warmup: usize,
+    threads: Option<usize>,
+) -> Result<()> {
+    if runs == 0 {
+        bail!("--runs must be at least 1");
+    }
+
+    if let Some(threads) = threads {
+        if threads == 0 {
+            bail!("--threads must be at least 1");
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build_global()
+            .context("configuring Rayon thread pool")?;
+    }
+
+    let prover: Prover = read(prover_path)
+        .with_context(|| format!("reading prover key {}", prover_path.display()))?;
+    let (constraints, witnesses) = prover.size();
+    println!("circuit: {constraints} constraints, {witnesses} witnesses");
+    println!("benchmark: {warmup} warm-up run(s), {runs} measured run(s); timing prove_with_toml");
+    println!("rayon worker threads: {}", rayon::current_num_threads());
+    println!("note: key loading is outside the timed region");
+
+    for i in 0..warmup {
+        let prover: Prover = read(prover_path)
+            .with_context(|| format!("reading prover key {}", prover_path.display()))?;
+        let start = Instant::now();
+        prover
+            .prove_with_toml(input)
+            .with_context(|| format!("warm-up proving with {}", input.display()))?;
+        println!(
+            "warm-up {}/{}: {:.3} s",
+            i + 1,
+            warmup,
+            start.elapsed().as_secs_f64()
+        );
+    }
+
+    let mut timings = Vec::with_capacity(runs);
+    for i in 0..runs {
+        let prover: Prover = read(prover_path)
+            .with_context(|| format!("reading prover key {}", prover_path.display()))?;
+        let start = Instant::now();
+        let proof = prover
+            .prove_with_toml(input)
+            .with_context(|| format!("proving with {}", input.display()))?;
+        let elapsed = start.elapsed();
+        println!(
+            "run {}/{}: {:.3} s ({} public inputs)",
+            i + 1,
+            runs,
+            elapsed.as_secs_f64(),
+            proof.public_inputs.0.len()
+        );
+        timings.push(elapsed);
+    }
+
+    timings.sort_unstable();
+    let sum: Duration = timings.iter().sum();
+    let mean = sum / u32::try_from(timings.len()).unwrap();
+    let median = if timings.len() % 2 == 0 {
+        let mid = timings.len() / 2;
+        (timings[mid - 1] + timings[mid]) / 2
+    } else {
+        timings[timings.len() / 2]
+    };
+
+    println!("prove_with_toml (TOML parsing + witness generation + proving):");
+    println!("  min:    {:.3} s", timings[0].as_secs_f64());
+    println!("  median: {:.3} s", median.as_secs_f64());
+    println!("  mean:   {:.3} s", mean.as_secs_f64());
+    println!(
+        "  max:    {:.3} s",
+        timings[timings.len() - 1].as_secs_f64()
+    );
 
     Ok(())
 }

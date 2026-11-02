@@ -1758,6 +1758,7 @@ dependencies = [
  "provekit-common",
  "provekit-prover",
  "provekit-verifier",
+ "rayon",
  "taceo-poseidon2",
 ]
 
