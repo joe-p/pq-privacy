@@ -1,3 +1,6 @@
+mod crypto;
+mod witness;
+
 use {
     anyhow::{Context, Result},
     clap::{Parser, Subcommand},
@@ -11,7 +14,7 @@ use {
 };
 
 #[derive(Parser)]
-#[command(about = "Prove and verify the Poseidon2 commitment circuit with ProveKit 1.0.3")]
+#[command(about = "Prove and verify a 2-in / 2-out privacy-pool UTXO spend with ProveKit 1.0.3")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -21,29 +24,35 @@ struct Cli {
 enum Command {
     /// Generate a proof from a prover key and a Prover.toml witness file.
     Prove {
-        #[arg(long, default_value = "artifacts/commitment.pkp")]
+        #[arg(long, default_value = "artifacts/utxo.pkp")]
         prover: PathBuf,
 
         #[arg(long, default_value = "circuit/Prover.toml")]
         input: PathBuf,
 
-        #[arg(long, default_value = "artifacts/proof.np")]
+        #[arg(long, default_value = "artifacts/utxo-proof.np")]
         out: PathBuf,
     },
 
     /// Verify a proof against a verifier key.
     Verify {
-        #[arg(long, default_value = "artifacts/commitment.pkv")]
+        #[arg(long, default_value = "artifacts/utxo.pkv")]
         verifier: PathBuf,
 
-        #[arg(long, default_value = "artifacts/proof.np")]
+        #[arg(long, default_value = "artifacts/utxo-proof.np")]
         proof: PathBuf,
     },
 
     /// Print the public inputs embedded in a proof.
     PublicInputs {
-        #[arg(long, default_value = "artifacts/proof.np")]
+        #[arg(long, default_value = "artifacts/utxo-proof.np")]
         proof: PathBuf,
+    },
+
+    /// Write the deterministic sample 2-in / 2-out witness.
+    SampleWitness {
+        #[arg(long, default_value = "circuit/Prover.toml")]
+        out: PathBuf,
     },
 }
 
@@ -80,6 +89,12 @@ fn main() -> Result<()> {
             for (i, value) in proof.public_inputs.0.iter().enumerate() {
                 println!("public_inputs[{i}] = {value}");
             }
+        }
+        Command::SampleWitness { out } => {
+            let witness = witness::sample_witness_toml();
+            std::fs::write(&out, witness)
+                .with_context(|| format!("writing witness to {}", out.display()))?;
+            println!("sample witness written to {}", out.display());
         }
     }
 

@@ -1753,10 +1753,12 @@ name = "host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ark-ff 0.6.0",
  "clap",
  "provekit-common",
  "provekit-prover",
  "provekit-verifier",
+ "taceo-poseidon2",
 ]
 
 [[package]]
@@ -4534,6 +4536,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "taceo-poseidon2"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec520fb3e8be3d68d4e40efc62ae332e129c33df335c35892f25a79e2621626f"
+dependencies = [
+ "ark-bn254",
+ "ark-ff 0.6.0",
+ "ark-std 0.6.0",
+ "num-traits",
 ]
 
 [[package]]

@@ -1,49 +1,102 @@
-# ProveKit 1.0.3 commitment demo
+# ProveKit 1.0.3 privacy-pool UTXO demo
 
 A Cargo workspace containing:
 
-- `circuit/` — a Noir circuit with a private `value` (plus a private `blinding`
-  factor) and a public `commitment`.
-- `host/` — a Rust binary that uses the ProveKit 1.0.3 crates to prove and
-  verify.
+- `circuit/` — a Noir 2-in / 2-out privacy-pool spend circuit.
+- `host/` — a Rust binary that generates a sample witness, proves, verifies, and
+  prints the public inputs using ProveKit 1.0.3.
 
-The circuit proves:
+## Circuit
+
+Each UTXO is a note commitment:
 
 ```text
-commitment = Poseidon2::bn254::permutation::t2([value, blinding])[0]
+owner_address  = Poseidon2::t3([DOMAIN_OWNER, spend_secret, 0])[0]
+note_leaf = Poseidon2::t4([DOMAIN_NOTE, owner_address, amount, blinding])[0]
 ```
 
-`value` and `blinding` are private witnesses; `commitment` is public. The
-blinding factor makes the commitment hiding. Use a fresh, unpredictable
-blinding factor per commitment so the public commitment does not leak the
-value.
+For an input note, `owner_address` belongs to the sender. For an output note, it is
+the receiver's address. Spending an input proves knowledge of
+`spend_secret`, which remains a private signal.
+
+A spend proves all of the following:
+
+1. Both input notes exist in the depth-20 Merkle tree with public `merkle_root`.
+2. The prover knows the owner secret for each input note.
+3. The two public `nullifiers` are correctly derived:
+   ```text
+   nullifier = Poseidon2::t3([DOMAIN_NULLIFIER, spend_secret, note_leaf])[0]
+   ```
+4. The two public `output_leaves` commit to the private receiver, amount, and
+   blinding of each output.
+5. Value conservation holds:
+   ```text
+   in_amount[0] + in_amount[1] == out_amount[0] + out_amount[1] + fee
+   ```
+6. All amounts and the fee are `u64` values.
+7. The two input nullifiers are distinct, and the two output leaves differ.
+
+Public inputs are, in order:
+
+```text
+merkle_root
+nullifiers[0]
+nullifiers[1]
+output_leaves[0]
+output_leaves[1]
+fee
+```
+
+Amounts, senders, receivers, blinding factors, Merkle paths, and index values
+are private. The fee is public.
+
+A proof only prevents double spending together with an application-level
+nullifier set: reject any transaction whose nullifier has already been seen.
 
 ## Prerequisites
 
-- Rust (the workspace pins ProveKit crate versions to `=1.0.3`)
-- The ProveKit CLI 1.0.3 for compiling the Noir package:
+- Rust (the workspace pins the ProveKit crates to `=1.0.3`)
+- The ProveKit CLI 1.0.3
 
-If you are using mise: `mise install` otherwise:
+If you are using mise:
+
+```sh
+mise install
+```
+
+Otherwise:
 
 ```sh
 cargo install provekit-cli --version '=1.0.3' --locked
 ```
 
-## 1. Prepare the circuit keys
+## 1. Generate the sample witness
 
 From the workspace root:
 
 ```sh
+cargo run --release -p host -- sample-witness
+```
+
+This writes `circuit/Prover.toml` with two input notes at tree positions 0 and
+1, two unrelated note leaves at positions 2 and 3, and an otherwise empty
+depth-20 tree.
+
+The sample spends 40 + 60 and creates outputs of 45 + 50 plus a public fee of 5.
+
+## 2. Prepare the circuit keys
+
+```sh
 mkdir -p artifacts
 provekit-cli prepare circuit \
-  --pkp artifacts/commitment.pkp \
-  --pkv artifacts/commitment.pkv
+  --pkp artifacts/utxo.pkp \
+  --pkv artifacts/utxo.pkv
 ```
 
 This compiles `circuit/` and writes the prover key (`.pkp`) and verifier key
 (`.pkv`).
 
-## 2. Prove
+## 3. Prove
 
 ```sh
 cargo run --release -p host -- prove
@@ -53,12 +106,12 @@ or with explicit paths:
 
 ```sh
 cargo run --release -p host -- prove \
-  --prover artifacts/commitment.pkp \
+  --prover artifacts/utxo.pkp \
   --input circuit/Prover.toml \
-  --out artifacts/proof.np
+  --out artifacts/utxo-proof.np
 ```
 
-## 3. Verify
+## 4. Verify
 
 ```sh
 cargo run --release -p host -- verify
@@ -68,31 +121,50 @@ or:
 
 ```sh
 cargo run --release -p host -- verify \
-  --verifier artifacts/commitment.pkv \
-  --proof artifacts/proof.np
+  --verifier artifacts/utxo.pkv \
+  --proof artifacts/utxo-proof.np
 ```
 
-## 4. Inspect the public input
+## 5. Inspect the public inputs
 
 ```sh
-cargo run --release -p host -- public-inputs --proof artifacts/proof.np
+cargo run --release -p host -- public-inputs
 ```
 
-The output contains the public `commitment`. The verifier only learns the
-commitment, not `value` or `blinding`.
+## Witness format
 
-## Sample witness
+`circuit/Prover.toml` contains the full private witness and the public values.
+The important private fields are:
 
-`circuit/Prover.toml` contains:
+```text
+in_spend_secret[2]        sender spending secrets
+in_amount[2]              input amounts (u64)
+in_blinding[2]            input note blindings
+in_path[2][20]            Merkle authentication paths
+in_index[2]               leaf indices
 
-```toml
-value = 42
-blinding = 3735928559
-commitment = '0x2ef568a50d121a6c0519a5e4ac5c3b3128e7e6194d68f06b6e5ed759f6872ca2'
+out_receiver_address[2]        receiver addresses
+out_amount[2]             output amounts (u64)
+out_blinding[2]           output note blindings
 ```
 
-The commitment is the Poseidon2 permutation of `[42, 3735928559]`. To create a
-new commitment, change `value` and `blinding`, then compute the matching
-commitment. The `host` crate intentionally does not generate the commitment;
-in an application the prover should compute it from the private witness, for
-example in Rust or with the same Poseidon2 implementation used by the circuit.
+The public fields are:
+
+```text
+merkle_root
+nullifiers[2]
+output_leaves[2]
+fee
+```
+
+The Rust host computes the same Poseidon2 note, Merkle, nullifier, and output
+leaf values as the Noir circuit. Use `host/src/crypto.rs` as the reference
+implementation when building a real tree/witness service.
+
+## Notes
+
+- Use a fresh, high-entropy blinding factor for every note.
+- The owner secret must be high entropy; the note commitment is public and a
+  low-entropy secret could be brute-forced.
+- A real pool must also handle encrypted note delivery so receivers learn the
+  openings of their output notes.
