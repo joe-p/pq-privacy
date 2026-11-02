@@ -2,20 +2,24 @@
 
 A Cargo workspace containing:
 
-- `circuit/` — a Noir workspace with generic spend logic and a 2-in / 2-out entry point.
-- `host/` — a Rust binary that generates a sample witness, proves, verifies, and
+- `circuit/` — a Noir workspace with reusable spend, deposit, and withdrawal
+  logic plus concrete entry points.
+- `host/` — a Rust binary that generates sample witnesses, proves, verifies, and
   prints the public inputs using ProveKit 1.0.3.
+- `algorand/` — a Puya TypeScript UTXO state contract and LocalNet e2e tests.
 
-## Circuit
+## Circuits
 
-The circuit is split into a reusable generic spend function and concrete entry
-point packages:
+The circuits are split into reusable generic functions and concrete entry point
+packages:
 
 ```text
 circuit/
   Nargo.toml          # Noir workspace
-  spend/              # generic spend<IN, OUT> library
-  spend_2x2/          # 2-in / 2-out entry point
+  spend/              # generic spend/deposit/withdraw library
+  spend_2x2/          # 2-in / 2-out private transfer
+  deposit/            # 0-in / 1-out deposit
+  withdraw/           # 2-in / 1-out withdrawal (one change note)
 ```
 
 `main` cannot be generic in Noir, so each supported input/output shape gets a
@@ -39,6 +43,8 @@ be computed on-chain: gnark's Poseidon2 width-2 permutation with 6 full and 50
 partial rounds, in Merkle-Damgard mode over 32-byte blocks. The Noir
 implementation lives in `circuit/spend/src/avm_poseidon2.nr`; it is deliberately
 different from the `t3`/`t4` permutations used for notes and nullifiers.
+
+### Spend
 
 A spend proves all of the following:
 
@@ -68,8 +74,62 @@ output_leaves[1]
 fee
 ```
 
-Amounts, senders, receivers, blinding factors, Merkle paths, and index values
-are private. The fee is public.
+### Deposit
+
+A deposit has no input notes. It creates one output note whose amount equals the
+public deposit amount:
+
+```text
+note_leaf == Poseidon2::t4([DOMAIN_NOTE, receiver, deposit_amount, blinding])[0]
+```
+
+The receiver address and blinding factor stay private, while `output_leaf` and
+`deposit_amount` are public. This proves that the commitment appended to the tree
+really represents the deposited amount.
+
+Public inputs are:
+
+```text
+output_leaf
+deposit_amount
+```
+
+The `deposit` package is a one-note deposit. The generic `deposit<OUT>` function
+in `circuit/spend/src/lib.nr` also supports multiple output notes whose amounts
+sum to `deposit_amount`.
+
+### Withdrawal
+
+A withdrawal spends two input notes exactly like a spend, but part of their value
+leaves the pool to a public recipient. The remaining value becomes one change
+note in the tree:
+
+```text
+in_amount[0] + in_amount[1]
+  == change_amount + withdraw_amount + fee
+```
+
+Set `change_amount` to zero to withdraw the full remaining balance. The public
+`withdraw_recipient` is the recipient's 32-byte Algorand address encoded as four
+big-endian `u64` limbs, which binds the payout destination to the proof.
+
+Public inputs are, in order:
+
+```text
+merkle_root
+nullifiers[0]
+nullifiers[1]
+output_leaf
+withdraw_recipient[0]
+withdraw_recipient[1]
+withdraw_recipient[2]
+withdraw_recipient[3]
+withdraw_amount
+fee
+```
+
+Amounts, senders, receivers, change-note blindings, Merkle paths, and index
+values are private. The withdrawal amount and fee are public.
 
 A proof only prevents double spending together with an application-level
 nullifier set: reject any transaction whose nullifier has already been seen.
@@ -91,19 +151,24 @@ Otherwise:
 cargo install provekit-cli --version '=1.0.3' --locked
 ```
 
-## 1. Generate the sample witness
+## 1. Generate the sample witnesses
 
 From the workspace root:
 
 ```sh
 cargo run --release -p host -- sample-witness
+cargo run --release -p host -- sample-deposit-witness
+cargo run --release -p host -- sample-withdraw-witness
 ```
 
-This writes `circuit/spend_2x2/Prover.toml` with two input notes at tree
-positions 0 and 1, two unrelated note leaves at positions 2 and 3, and an
-otherwise empty depth-20 tree.
+These write `circuit/spend_2x2/Prover.toml`, `circuit/deposit/Prover.toml`, and
+`circuit/withdraw/Prover.toml`. The spend and withdrawal samples use the same
+depth-20 tree: input notes live at positions 0 and 1, with unrelated notes at
+positions 2 and 3.
 
-The sample spends 40 + 60 and creates outputs of 45 + 50 plus a public fee of 5.
+The sample spend spends 40 + 60 and creates outputs of 45 + 50 plus a public fee
+of 5. The sample deposit creates a note worth 25. The sample withdrawal spends
+40 + 60, withdraws 70, pays a fee of 5, and creates a 25 change note.
 
 ## 2. Prepare the circuit keys
 
@@ -112,10 +177,16 @@ mkdir -p artifacts
 provekit-cli prepare circuit --package spend_2x2 \
   --pkp artifacts/utxo.pkp \
   --pkv artifacts/utxo.pkv
+provekit-cli prepare circuit --package deposit \
+  --pkp artifacts/deposit.pkp \
+  --pkv artifacts/deposit.pkv
+provekit-cli prepare circuit --package withdraw \
+  --pkp artifacts/withdraw.pkp \
+  --pkv artifacts/withdraw.pkv
 ```
 
-This compiles the `spend_2x2` package and writes the prover key (`.pkp`) and
-verifier key (`.pkv`).
+This compiles each package and writes its prover key (`.pkp`) and verifier key
+(`.pkv`).
 
 ## 3. Prove
 
@@ -130,6 +201,16 @@ cargo run --release -p host -- prove \
   --prover artifacts/utxo.pkp \
   --input circuit/spend_2x2/Prover.toml \
   --out artifacts/utxo-proof.np
+
+cargo run --release -p host -- prove \
+  --prover artifacts/deposit.pkp \
+  --input circuit/deposit/Prover.toml \
+  --out artifacts/deposit-proof.np
+
+cargo run --release -p host -- prove \
+  --prover artifacts/withdraw.pkp \
+  --input circuit/withdraw/Prover.toml \
+  --out artifacts/withdraw-proof.np
 ```
 
 ### Benchmarking proving time
@@ -167,24 +248,28 @@ hyperfine --warmup 1 --runs 5 \
 cargo run --release -p host -- verify
 ```
 
-or:
+or choose the verifier and proof explicitly:
 
 ```sh
 cargo run --release -p host -- verify \
-  --verifier artifacts/utxo.pkv \
-  --proof artifacts/utxo-proof.np
+  --verifier artifacts/deposit.pkv \
+  --proof artifacts/deposit-proof.np
+
+cargo run --release -p host -- verify \
+  --verifier artifacts/withdraw.pkv \
+  --proof artifacts/withdraw-proof.np
 ```
 
 ## 5. Inspect the public inputs
 
 ```sh
-cargo run --release -p host -- public-inputs
+cargo run --release -p host -- public-inputs --proof artifacts/withdraw-proof.np
 ```
 
 ## Witness format
 
-`circuit/spend_2x2/Prover.toml` contains the full private witness and the public values.
-The important private fields are:
+`circuit/spend_2x2/Prover.toml` contains the full private witness and the public
+values. The important private fields are:
 
 ```text
 in_spend_secret[2]        sender spending secrets
@@ -193,7 +278,7 @@ in_blinding[2]            input note blindings
 in_path[2][20]            Merkle authentication paths
 in_index[2]               leaf indices
 
-out_receiver_address[2]        receiver addresses
+out_receiver_address[2]   receiver addresses
 out_amount[2]             output amounts (u64)
 out_blinding[2]           output note blindings
 ```
@@ -207,9 +292,40 @@ output_leaves[2]
 fee
 ```
 
+`circuit/deposit/Prover.toml` contains the private
+`out_receiver_address`, `out_amount`, and `out_blinding`, plus the public
+`output_leaf` and `deposit_amount`.
+
+`circuit/withdraw/Prover.toml` uses the same input-note fields as the spend,
+plus a private change note (`out_receiver_address`, `out_amount`,
+`out_blinding`) and the public `output_leaf`, `withdraw_recipient`,
+`withdraw_amount`, and `fee`.
+
 The Rust host computes the same Poseidon2 note, Merkle, nullifier, and output
-leaf values as the Noir circuit. Use `host/src/crypto.rs` as the reference
+leaf values as the Noir circuits. Use `host/src/crypto.rs` as the reference
 implementation when building a real tree/witness service.
+
+## Contract
+
+The Algorand contract in `algorand/contracts/utxo_state.algo.ts` exposes:
+
+```text
+deposit(payment, outputLeaf)
+spend(utxoRoot, utxoFees, nullifiers, outs)
+withdraw(utxoRoot, utxoFees, nullifiers, outs, recipient, withdrawAmount)
+```
+
+All three methods require the creator (the verifier/relayer account) as sender.
+The contract does not verify zk proofs on-chain; the creator validates the proof
+first and then submits only the verified public inputs.
+
+- `deposit` reads the deposit amount from the grouped payment, checks that the payment goes to the app, then appends the deposit commitment to the tree.
+- `spend` records nullifiers and appends output commitments.
+- `withdraw` records nullifiers, appends change commitments, checks that the app
+  retains its box minimum balance, and pays `withdrawAmount` to `recipient` with
+  an inner payment.
+- `spend` and `withdraw` use the public fee to cover nullifier box MBR, then pass
+  any excess to the existing grouped fee-coverage helper.
 
 ## Notes
 
@@ -218,13 +334,15 @@ implementation when building a real tree/witness service.
   low-entropy secret could be brute-forced.
 - A real pool must also handle encrypted note delivery so receivers learn the
   openings of their output notes.
+- Deposits are not spendable until their note commitment has been appended to
+  the tree and the receiver knows the note opening.
 
 ## Contract e2e tests
 
 The Algorand contract lives in `algorand/contracts/`. Its end-to-end tests compile
 the contract to ARC-56, deploy it to AlgoKit LocalNet, and exercise bootstrap,
-spend, nullifier, root, sender, and fee checks through
-[`@algosdk/future`](https://github.com/algorandfoundation/algosdk-future-ts).
+deposit, spend, withdrawal, nullifier, root, sender, balance, and fee checks
+through [`@algosdk/future`](https://github.com/algorandfoundation/algosdk-future-ts).
 
 Start LocalNet once:
 

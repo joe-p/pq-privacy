@@ -89,16 +89,7 @@ pub fn sample_witness_toml() -> String {
         format_field_array(&in_spend_secret)
     )
     .unwrap();
-    writeln!(
-        toml,
-        "in_amount = [{}]",
-        in_amount
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
-    .unwrap();
+    writeln!(toml, "in_amount = {}", format_u64_array(&in_amount)).unwrap();
     writeln!(toml, "in_blinding = {}", format_field_array(&in_blinding)).unwrap();
 
     writeln!(toml, "in_path = [").unwrap();
@@ -123,16 +114,7 @@ pub fn sample_witness_toml() -> String {
         format_field_array(&out_receiver_address)
     )
     .unwrap();
-    writeln!(
-        toml,
-        "out_amount = [{}]",
-        out_amount
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
-    .unwrap();
+    writeln!(toml, "out_amount = {}", format_u64_array(&out_amount)).unwrap();
     writeln!(toml, "out_blinding = {}", format_field_array(&out_blinding)).unwrap();
     writeln!(toml, "merkle_root = {}", format_field(root)).unwrap();
     writeln!(toml, "nullifiers = {}", format_field_array(&nullifiers)).unwrap();
@@ -148,6 +130,165 @@ pub fn sample_witness_toml() -> String {
     writeln!(toml, "# merkle depth = {DEPTH}").unwrap();
 
     toml
+}
+
+/// Build a deterministic sample witness for a one-note deposit.
+pub fn sample_deposit_witness_toml() -> String {
+    let receiver_address = owner_address(Fr::from(333));
+    let amount = 25_u64;
+    let blinding = Fr::from(3001);
+    let output_leaf = note_leaf(receiver_address, Fr::from(amount), blinding);
+
+    let mut toml = String::new();
+
+    writeln!(
+        toml,
+        "out_receiver_address = {}",
+        format_field(receiver_address)
+    )
+    .unwrap();
+    writeln!(toml, "out_amount = {amount}").unwrap();
+    writeln!(toml, "out_blinding = {}", format_field(blinding)).unwrap();
+    writeln!(toml, "output_leaf = {}", format_field(output_leaf)).unwrap();
+    writeln!(toml, "deposit_amount = {amount}").unwrap();
+
+    toml
+}
+
+/// Build a deterministic sample witness for a 2-in / 1-out withdrawal.
+///
+/// The tree is the same as the sample spend tree. The transaction withdraws 70
+/// from inputs worth 100, pays a fee of 5, and keeps 25 as a change note.
+pub fn sample_withdraw_witness_toml() -> String {
+    let in_spend_secret = [Fr::from(111), Fr::from(222)];
+    let in_amount = [40_u64, 60_u64];
+    let in_blinding = [Fr::from(1001), Fr::from(1002)];
+    let in_index = [0_usize, 1_usize];
+
+    let in_leaves = [
+        note_leaf(
+            owner_address(in_spend_secret[0]),
+            Fr::from(in_amount[0]),
+            in_blinding[0],
+        ),
+        note_leaf(
+            owner_address(in_spend_secret[1]),
+            Fr::from(in_amount[1]),
+            in_blinding[1],
+        ),
+    ];
+
+    let unrelated_leaves = [
+        note_leaf(owner_address(Fr::from(901)), Fr::from(7), Fr::from(9001)),
+        note_leaf(owner_address(Fr::from(902)), Fr::from(9), Fr::from(9002)),
+    ];
+
+    let leaves = [
+        in_leaves[0],
+        in_leaves[1],
+        unrelated_leaves[0],
+        unrelated_leaves[1],
+    ];
+    let levels = merkle_levels(&leaves);
+    let root = merkle_root(&levels);
+    let in_paths = in_index.map(|index| merkle_path(&levels, index));
+    let nullifiers = [
+        nullifier(in_spend_secret[0], in_leaves[0]),
+        nullifier(in_spend_secret[1], in_leaves[1]),
+    ];
+
+    let withdraw_amount = 70_u64;
+    let fee = 5_u64;
+    let change_amount = in_amount[0] + in_amount[1] - withdraw_amount - fee;
+    let out_receiver_address = owner_address(Fr::from(555));
+    let out_blinding = Fr::from(4001);
+    let output_leaf = note_leaf(out_receiver_address, Fr::from(change_amount), out_blinding);
+
+    // A dummy 32-byte recipient address split into four big-endian u64 limbs.
+    let withdraw_recipient = [
+        0x1122_3344_5566_7788_u64,
+        0x99aa_bbcc_ddee_ff00_u64,
+        0x0123_4567_89ab_cdef_u64,
+        0xfedc_ba98_7654_3210_u64,
+    ];
+
+    assert_eq!(
+        in_amount[0] + in_amount[1],
+        change_amount + withdraw_amount + fee
+    );
+    for (index, leaf) in in_leaves.iter().enumerate() {
+        assert_eq!(
+            root_from_path(*leaf, &in_paths[index], in_index[index]),
+            root
+        );
+    }
+
+    let mut toml = String::new();
+
+    writeln!(
+        toml,
+        "in_spend_secret = {}",
+        format_field_array(&in_spend_secret)
+    )
+    .unwrap();
+    writeln!(toml, "in_amount = {}", format_u64_array(&in_amount)).unwrap();
+    writeln!(toml, "in_blinding = {}", format_field_array(&in_blinding)).unwrap();
+
+    writeln!(toml, "in_path = [").unwrap();
+    for path in &in_paths {
+        writeln!(toml, "  {},", format_field_array(path)).unwrap();
+    }
+    writeln!(toml, "]").unwrap();
+
+    writeln!(
+        toml,
+        "in_index = [{}]",
+        in_index
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+    .unwrap();
+    writeln!(
+        toml,
+        "out_receiver_address = {}",
+        format_field(out_receiver_address)
+    )
+    .unwrap();
+    writeln!(toml, "out_amount = {change_amount}").unwrap();
+    writeln!(toml, "out_blinding = {}", format_field(out_blinding)).unwrap();
+    writeln!(toml, "merkle_root = {}", format_field(root)).unwrap();
+    writeln!(toml, "nullifiers = {}", format_field_array(&nullifiers)).unwrap();
+    writeln!(toml, "output_leaf = {}", format_field(output_leaf)).unwrap();
+    writeln!(
+        toml,
+        "withdraw_recipient = {}",
+        format_u64_array(&withdraw_recipient)
+    )
+    .unwrap();
+    writeln!(toml, "withdraw_amount = {withdraw_amount}").unwrap();
+    writeln!(toml, "fee = {fee}").unwrap();
+    writeln!(toml, "# merkle depth = {DEPTH}").unwrap();
+
+    toml
+}
+
+fn format_u64_array(values: &[u64]) -> String {
+    let values = values
+        .iter()
+        .map(|value| {
+            // TOML integers are signed 64-bit. Larger u64 values (common in
+            // address limbs) must be quoted for Noir's input parser.
+            if *value > i64::MAX as u64 {
+                format!("\"{value}\"")
+            } else {
+                value.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("[{values}]")
 }
 
 #[cfg(test)]
@@ -169,6 +310,43 @@ mod tests {
             "merkle_root",
             "nullifiers",
             "output_leaves",
+            "fee",
+        ] {
+            assert!(witness.contains(key), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn deposit_witness_contains_all_inputs() {
+        let witness = sample_deposit_witness_toml();
+        for key in [
+            "out_receiver_address",
+            "out_amount",
+            "out_blinding",
+            "output_leaf",
+            "deposit_amount",
+        ] {
+            assert!(witness.contains(key), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn withdraw_witness_contains_all_inputs() {
+        let witness = sample_withdraw_witness_toml();
+        for key in [
+            "in_spend_secret",
+            "in_amount",
+            "in_blinding",
+            "in_path",
+            "in_index",
+            "out_receiver_address",
+            "out_amount",
+            "out_blinding",
+            "merkle_root",
+            "nullifiers",
+            "output_leaf",
+            "withdraw_recipient",
+            "withdraw_amount",
             "fee",
         ] {
             assert!(witness.contains(key), "missing {key}");

@@ -1,4 +1,5 @@
 import {
+  Account,
   assert,
   contract,
   BoxMap,
@@ -95,6 +96,81 @@ export class UtxoState extends PoseidonBn254RotatingTree {
     const nullifierMbr: uint64 = postMBR - preMBR;
 
     assert(utxoFees >= nullifierMbr, "Fees do not cover storage cost");
+
+    this.maybeCoverFee(utxoFees - nullifierMbr);
+  }
+
+  /**
+   * Append a deposit note commitment to the tree.
+   *
+   * The creator (the proof verifier/relayer) calls this after validating a
+   * deposit proof. The deposited amount comes directly from the grouped payment,
+   * so the contract does not trust a separate caller-supplied amount.
+   */
+  deposit(payment: gtxn.PaymentTxn, outputLeaf: Uint256) {
+    this.assertSender();
+    assert(payment.amount > 0, "Deposit amount must be positive");
+    assert(
+      payment.receiver === Global.currentApplicationAddress,
+      "Deposit payment must be sent to app",
+    );
+
+    this.addLeaf(outputLeaf);
+  }
+
+  /**
+   * Spend input notes, append optional change notes, and pay a public recipient.
+   *
+   * The creator calls this after validating a withdrawal proof whose public
+   * inputs include `utxoRoot`, `nullifiers`, change `outs`, `recipient`, and
+   * `withdrawAmount`. The inner payment is atomic with the nullifier and tree
+   * updates.
+   */
+  withdraw(
+    utxoRoot: Uint256,
+    utxoFees: uint64,
+    nullifiers: Uint256[],
+    outs: Uint256[],
+    recipient: Account,
+    withdrawAmount: uint64,
+  ) {
+    this.assertSender();
+    assert(withdrawAmount > 0, "Withdrawal amount must be positive");
+
+    const preMBR = Global.currentApplicationAddress.minBalance;
+
+    for (const nullifier of nullifiers) {
+      assert(!this.nullifiers(nullifier).exists, "Nullifier already exists");
+
+      this.nullifiers(nullifier).create();
+    }
+
+    assert(this.isValidRoot(utxoRoot), "Invalid UTXO root");
+
+    for (const out of outs) {
+      this.addLeaf(out);
+    }
+
+    const postMBR = Global.currentApplicationAddress.minBalance;
+
+    const nullifierMbr: uint64 = postMBR - preMBR;
+
+    assert(utxoFees >= nullifierMbr, "Fees do not cover storage cost");
+
+    // The app account backs every outstanding note. Never let a withdrawal take
+    // it below the minimum balance required by its boxes.
+    const appBalance = Global.currentApplicationAddress.balance;
+    assert(
+      appBalance >= postMBR + withdrawAmount,
+      "Insufficient pool balance for withdrawal",
+    );
+
+    itxn
+      .payment({
+        receiver: recipient,
+        amount: withdrawAmount,
+      })
+      .submit();
 
     this.maybeCoverFee(utxoFees - nullifierMbr);
   }

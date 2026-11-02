@@ -18,7 +18,9 @@ use {
 };
 
 #[derive(Parser)]
-#[command(about = "Prove and verify a 2-in / 2-out privacy-pool UTXO spend with ProveKit 1.0.3")]
+#[command(
+    about = "Prove and verify privacy-pool UTXO spend, deposit, and withdrawal circuits with ProveKit 1.0.3"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -53,9 +55,21 @@ enum Command {
         proof: PathBuf,
     },
 
-    /// Write the deterministic sample 2-in / 2-out witness.
+    /// Write the deterministic sample 2-in / 2-out spend witness.
     SampleWitness {
         #[arg(long, default_value = "circuit/spend_2x2/Prover.toml")]
+        out: PathBuf,
+    },
+
+    /// Write the deterministic sample one-note deposit witness.
+    SampleDepositWitness {
+        #[arg(long, default_value = "circuit/deposit/Prover.toml")]
+        out: PathBuf,
+    },
+
+    /// Write the deterministic sample 2-in / 1-out withdrawal witness.
+    SampleWithdrawWitness {
+        #[arg(long, default_value = "circuit/withdraw/Prover.toml")]
         out: PathBuf,
     },
 
@@ -116,10 +130,13 @@ fn main() -> Result<()> {
             }
         }
         Command::SampleWitness { out } => {
-            let witness = witness::sample_witness_toml();
-            std::fs::write(&out, witness)
-                .with_context(|| format!("writing witness to {}", out.display()))?;
-            println!("sample witness written to {}", out.display());
+            write_sample_witness(&out, witness::sample_witness_toml())?;
+        }
+        Command::SampleDepositWitness { out } => {
+            write_sample_witness(&out, witness::sample_deposit_witness_toml())?;
+        }
+        Command::SampleWithdrawWitness { out } => {
+            write_sample_witness(&out, witness::sample_withdraw_witness_toml())?;
         }
         Command::Bench {
             prover,
@@ -130,6 +147,13 @@ fn main() -> Result<()> {
         } => bench(&prover, &input, runs, warmup, threads)?,
     }
 
+    Ok(())
+}
+
+fn write_sample_witness(out: &std::path::Path, witness: String) -> Result<()> {
+    std::fs::write(out, witness)
+        .with_context(|| format!("writing witness to {}", out.display()))?;
+    println!("sample witness written to {}", out.display());
     Ok(())
 }
 

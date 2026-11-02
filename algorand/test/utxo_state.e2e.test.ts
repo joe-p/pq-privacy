@@ -121,6 +121,55 @@ async function spend(
   });
 }
 
+async function deposit(
+  appClient: ARC56AppClient,
+  sender: DeployedApp["creator"],
+  params: {
+    amount: bigint;
+    outputLeaf: bigint;
+    paymentReceiver?: string;
+  },
+) {
+  return appClient.methodCall({
+    sender,
+    method: "deposit",
+    methodArgs: [
+      {
+        sender,
+        receiver: params.paymentReceiver ?? appClient.appAddress,
+        amount: params.amount,
+      },
+      params.outputLeaf,
+    ],
+  });
+}
+
+async function withdraw(
+  appClient: ARC56AppClient,
+  sender: DeployedApp["creator"],
+  params: {
+    root: bigint;
+    fee?: bigint;
+    nullifiers: bigint[];
+    outs: bigint[];
+    recipient: string;
+    amount: bigint;
+  },
+) {
+  return appClient.methodCall({
+    sender,
+    method: "withdraw",
+    methodArgs: [
+      params.root,
+      params.fee ?? 100_000n,
+      params.nullifiers,
+      params.outs,
+      params.recipient,
+      params.amount,
+    ],
+  });
+}
+
 async function lastRoot(appClient: ARC56AppClient): Promise<bigint> {
   return appClient.getState.key<bigint>("lastComputedRoot");
 }
@@ -238,6 +287,120 @@ describe("UtxoState e2e", () => {
         fee: 0n,
         nullifiers: [51n, 52n],
         outs: [53n, 54n],
+      }),
+    ).rejects.toThrow(/Fees do not cover storage cost/);
+  });
+
+  it("appends a deposit note and only accepts deposits from the creator", async () => {
+    const { appClient, creator } = await deployApp();
+    await bootstrap(appClient, creator);
+
+    const beforeRoot = await lastRoot(appClient);
+    await deposit(appClient, creator, { amount: 100n, outputLeaf: 61n });
+
+    const state = await appClient.getState.global();
+    expect(state.keys.treeIndex).toBe(1n);
+    expect(await lastRoot(appClient)).not.toBe(beforeRoot);
+
+    const other = await localnet.generateAccount({ fund: 1_000_000n });
+    await expect(
+      deposit(appClient, other, { amount: 100n, outputLeaf: 62n }),
+    ).rejects.toThrow(/txn must be sent from creator/);
+  });
+
+  it("rejects a zero-value deposit", async () => {
+    const { appClient, creator } = await deployApp();
+    await bootstrap(appClient, creator);
+
+    await expect(
+      deposit(appClient, creator, { amount: 0n, outputLeaf: 63n }),
+    ).rejects.toThrow(/Deposit amount must be positive/);
+  });
+
+  it("rejects a deposit payment sent somewhere other than the app", async () => {
+    const { appClient, creator } = await deployApp();
+    await bootstrap(appClient, creator);
+    const other = await localnet.generateAccount({ fund: 0n });
+
+    await expect(
+      deposit(appClient, creator, {
+        amount: 200_000n,
+        paymentReceiver: other.address.toString(),
+        outputLeaf: 65n,
+      }),
+    ).rejects.toThrow(/Deposit payment must be sent to app/);
+  });
+
+  it("withdraws to a recipient, records nullifiers, and appends change", async () => {
+    const { appClient, creator } = await deployApp();
+    await bootstrap(appClient, creator);
+
+    const recipient = await localnet.generateAccount({ fund: 0n });
+    const nullifiers = [71n, 72n];
+    const outs = [73n];
+
+    await withdraw(appClient, creator, {
+      root: await lastRoot(appClient),
+      nullifiers,
+      outs,
+      recipient: recipient.address.toString(),
+      amount: 200_000n,
+    });
+
+    const state = await appClient.getState.global();
+    expect(state.keys.treeIndex).toBe(1n);
+    expect(await lastRoot(appClient)).not.toBe(0n);
+
+    const boxes = await appClient.getState.box();
+    const storedNullifiers = boxes.maps.nullifiers.map((entry) => entry.key);
+    expect(storedNullifiers).toEqual(expect.arrayContaining([...nullifiers]));
+  });
+
+  it("rejects a zero-value withdrawal", async () => {
+    const { appClient, creator } = await deployApp();
+    await bootstrap(appClient, creator);
+    const recipient = await localnet.generateAccount({ fund: 0n });
+
+    await expect(
+      withdraw(appClient, creator, {
+        root: await lastRoot(appClient),
+        nullifiers: [81n, 82n],
+        outs: [83n],
+        recipient: recipient.address.toString(),
+        amount: 0n,
+      }),
+    ).rejects.toThrow(/Withdrawal amount must be positive/);
+  });
+
+  it("rejects a withdrawal that exceeds the pool balance", async () => {
+    const { appClient, creator } = await deployApp();
+    await bootstrap(appClient, creator);
+    const recipient = await localnet.generateAccount({ fund: 0n });
+
+    await expect(
+      withdraw(appClient, creator, {
+        root: await lastRoot(appClient),
+        nullifiers: [91n, 92n],
+        outs: [93n],
+        recipient: recipient.address.toString(),
+        amount: 100_000_000n,
+      }),
+    ).rejects.toThrow(/Insufficient pool balance for withdrawal/);
+  });
+
+  it("rejects a withdrawal fee that does not cover nullifier box storage", async () => {
+    const { appClient, creator } = await deployApp();
+    await bootstrap(appClient, creator);
+    const recipient = await localnet.generateAccount({ fund: 0n });
+
+    await expect(
+      withdraw(appClient, creator, {
+        root: await lastRoot(appClient),
+        fee: 0n,
+        nullifiers: [101n, 102n],
+        outs: [103n],
+        recipient: recipient.address.toString(),
+        amount: 1_000n,
       }),
     ).rejects.toThrow(/Fees do not cover storage cost/);
   });

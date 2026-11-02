@@ -1,0 +1,8 @@
+[package]
+name = "deposit"
+type = "bin"
+authors = [""]
+compiler_version = ">=0.22.0"
+
+[dependencies]
+spend = { path = "../spend" }
