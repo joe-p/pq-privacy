@@ -9,6 +9,8 @@ import {
   uint64,
   ensureBudget,
   BoxMap,
+  err,
+  contract,
 } from "@algorandfoundation/algorand-typescript";
 import { Uint256 } from "@algorandfoundation/algorand-typescript/arc4";
 
@@ -18,7 +20,7 @@ const ROOT_CACHE_SIZE = 50;
 
 const EPOCHS_PER_BOX = 32;
 
-export abstract class RotatingMerkleTree extends Contract {
+export class RotatingMerkleTree extends Contract {
   rootCache = Box<FixedArray<Uint256, typeof ROOT_CACHE_SIZE>>({ key: "r" });
 
   rootCounter = GlobalState<uint64>({ key: "c" });
@@ -37,8 +39,12 @@ export abstract class RotatingMerkleTree extends Contract {
     keyPrefix: "e",
   });
 
-  protected abstract hash(left: Uint256, right: Uint256): Uint256;
-  protected abstract hashCost(): uint64;
+  protected hash(_left: Uint256, _right: Uint256): Uint256 {
+    err("hash not implemented!");
+  }
+  protected hashCost(): uint64 {
+    err("hashCost not implemented!");
+  }
 
   protected bootstrap(): void {
     ensureBudget(this.hashCost() * TREE_DEPTH);
@@ -157,6 +163,7 @@ export abstract class RotatingMerkleTree extends Contract {
   }
 }
 
+@contract({ avmVersion: 13 })
 export class PoseidonBn254RotatingTree extends RotatingMerkleTree {
   protected hashCost(): uint64 {
     // Cost: BN254t2=7 + 350 per 32 bytes of A; BLS12_381t2=7 + 350 per 32 bytes of A
