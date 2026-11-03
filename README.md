@@ -7,6 +7,9 @@ A Cargo workspace containing:
 - `host/` — a Rust binary that generates sample witnesses, proves, verifies, and
   prints the public inputs using ProveKit 1.0.3.
 - `algorand/` — a Puya TypeScript UTXO state contract and LocalNet e2e tests.
+- `scripts/ultrahonk.sh` — an optional Barretenberg UltraHonk build/prove path
+  that also emits Solidity verifiers. It does not use or change the ProveKit
+  artifacts.
 
 ## Circuits
 
@@ -269,6 +272,75 @@ cargo run --release -p host -- verify \
 ```sh
 cargo run --release -p host -- public-inputs --proof artifacts/withdraw-proof.np
 ```
+
+## Alternative backend: UltraHonk
+
+The circuits are standard Noir/ACIR, so they can also be proved with Aztec's
+Barretenberg backend instead of ProveKit. This path does not use the ProveKit
+keys or Rust host; it compiles and executes the same `circuit/` workspace with
+Nargo and feeds the artifacts to `bb`.
+
+Install a compatible toolchain:
+
+```sh
+bbup -v 6.0.0
+```
+
+Then build and prove everything:
+
+```sh
+./scripts/ultrahonk.sh all
+```
+
+or use the mise task:
+
+```sh
+mise run ultrahonk
+```
+
+The script picks up every `type = "bin"` package in `circuit/` and writes to
+`artifacts/ultrahonk/<package>/`:
+
+```text
+vk
+vk_hash
+proof
+public_inputs
+Verifier.sol
+```
+
+Individual steps are also available:
+
+```sh
+./scripts/ultrahonk.sh build                 # nargo compile + execute
+./scripts/ultrahonk.sh prove spend_2x2       # build, write vk, prove
+./scripts/ultrahonk.sh verify spend_2x2
+./scripts/ultrahonk.sh solidity spend_2x2    # write Verifier.sol from vk
+./scripts/ultrahonk.sh clean                 # remove artifacts/ultrahonk
+```
+
+By default `BB_VERIFIER_TARGET=evm`, which uses the keccak transcript so the
+proof matches the generated Solidity verifier. The generated contract exposes:
+
+```solidity
+verify(bytes calldata proof, bytes32[] calldata publicInputs)
+```
+
+`proof` is the binary file written by `bb`, and `publicInputs` is the sequence
+of 32-byte words in `public_inputs`. For the EVM target the pairing-point data
+is carried inside `proof`, so the Solidity call only needs the circuit's actual
+public inputs (7 words for `spend_2x2`, 2 for `deposit`, 11 for `withdraw`).
+
+For faster off-chain proving, use `BB_VERIFIER_TARGET=noir-recursive` to select
+the Poseidon2 transcript. Solidity verifier generation is skipped for non-EVM
+targets.
+
+The generated Solidity is Barretenberg's standard EVM UltraHonk verifier. It is
+emitted as-is; compiling it with the experimental Algorand Solidity compiler is
+out of scope for this script.
+
+Generated files under `artifacts/ultrahonk/` are ignored by git. The existing
+ProveKit workflow and `artifacts/*.pkp`/`*.pkv` files are untouched.
 
 ## Witness format
 
