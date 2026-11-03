@@ -9,6 +9,14 @@ run = "./scripts/ultrahonk.sh all"
 description = "Compile the Noir circuits and generate their UltraHonk witnesses"
 run = "./scripts/ultrahonk.sh build"
 
+[tasks.ultrahonk-avm]
+description = "Compile the UltraHonk Solidity verifiers to AVM with puya-sol"
+run = "./scripts/ultrahonk.sh avm"
+
+[tasks.ultrahonk-avm-split]
+description = "Compile linked, under-16KiB UltraHonk verifiers to AVM"
+run = "./scripts/ultrahonk.sh avm-split"
+
 [tasks.ultrahonk-clean]
 description = "Remove generated UltraHonk artifacts"
 run = "./scripts/ultrahonk.sh clean"

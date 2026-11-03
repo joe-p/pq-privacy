@@ -335,9 +335,98 @@ For faster off-chain proving, use `BB_VERIFIER_TARGET=noir-recursive` to select
 the Poseidon2 transcript. Solidity verifier generation is skipped for non-EVM
 targets.
 
-The generated Solidity is Barretenberg's standard EVM UltraHonk verifier. It is
-emitted as-is; compiling it with the experimental Algorand Solidity compiler is
-out of scope for this script.
+The generated Solidity is Barretenberg's standard EVM UltraHonk verifier. The
+script can optionally feed it to the experimental Algorand Solidity compiler
+(`puya-sol`) as described below.
+
+### AVM compilation
+
+If `puya-sol` and its `puya` backend are available, the same script can compile
+the generated verifier to AVM.
+
+The straightforward build is useful for inspection, but its single approval
+program is about **28 KB**, over the AVM's **16 KiB** limit:
+
+```sh
+./scripts/ultrahonk.sh avm
+mise run ultrahonk-avm
+```
+
+For a deployable split build:
+
+```sh
+./scripts/ultrahonk.sh avm-split
+mise run ultrahonk-avm-split
+```
+
+`avm-split` automatically post-processes `Verifier.sol` with
+`scripts/split_honk_verifier.py`:
+
+1. makes `ZKTranscriptLib.loadProof` external so the transcript library can be
+   linked out;
+2. strips custom-error arguments from `require(...)` calls to reduce bytecode;
+3. compiles with `--delegatable --link-library RelationsLib
+   --link-library ZKTranscriptLib`, producing three apps.
+
+Example sizes for `deposit`:
+
+| Program | Approval bytes |
+|---|---:|
+| `HonkVerifier` | 16,252 |
+| `HonkVerifier__runtime` | 16,099 |
+| `RelationsLib` | 14,297 |
+| `RelationsLib__runtime` | 14,342 |
+| `ZKTranscriptLib` | 7,072 |
+| `ZKTranscriptLib__runtime` | 7,122 |
+
+`spend_2x2` and `withdraw` produce 16,256 and 16,255-byte main programs. All are
+under 16 KiB, though the main program has only ~130 bytes of headroom.
+
+Deployment is now multi-app: deploy `RelationsLib` and `ZKTranscriptLib` first,
+then deploy `HonkVerifier` with the `TMPL_LIB_RelationsLib` and
+`TMPL_LIB_ZKTranscriptLib` template values set to the two library app IDs.
+`options.json` in the output directory lists the template names.
+
+By default the tool paths are:
+
+```text
+../../other/puya-sol/build/puya-sol
+../../other/puya-sol/puya/.venv/bin/puya
+```
+
+Override with `PUYA_SOL_BIN` and `PUYA_BIN` if they live elsewhere. If the Puya
+venv is missing, create it from the pinned submodule:
+
+```sh
+(cd ../../other/puya-sol/puya && uv sync --frozen)
+```
+
+The checked-out `puya-sol` build crashes in `--delegatable` when translating a
+library with an external function. `scripts/patches/puya-sol-avm-split.patch`
+contains the one-file fix (skip the EVM storage runtime for pure libraries).
+Apply it and rebuild:
+
+```sh
+(cd ../../other/puya-sol
+ git apply /path/to/pq-privacy/scripts/patches/puya-sol-avm-split.patch
+ cmake --build build -j8)
+```
+
+Outputs go to `artifacts/ultrahonk/<package>/avm/` and
+`artifacts/ultrahonk/<package>/avm-split/` respectively, including TEAL, ARC-56,
+bytecode, `options.json`, and `artifact-manifest.json`.
+
+There is still a runtime blocker: the verifier ABI takes the proof as one
+`bytes` value, but AVM values are capped at 4,096 bytes and the EVM-target
+proofs are 7,232 bytes (`deposit`) and 8,768 bytes (`spend_2x2`/`withdraw`).
+Puya warns `extract3 buffer overflow; will fail at runtime if reached` for the
+proof-decoding paths. So the split build fits the 16 KiB program limit, but it
+is not deployable as-is until the proof is passed in chunks or through boxes and
+`loadProof` is changed to consume that representation. The constant-`bzero`
+warning needs the same runtime review.
+
+Generated files under `artifacts/ultrahonk/` are ignored by git. The existing
+ProveKit workflow and `artifacts/*.pkp`/`*.pkv` files are untouched.
 
 Generated files under `artifacts/ultrahonk/` are ignored by git. The existing
 ProveKit workflow and `artifacts/*.pkp`/`*.pkv` files are untouched.

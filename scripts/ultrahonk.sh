@@ -6,7 +6,7 @@
 # on ProveKit artifacts; it only uses the ACIR/witness files produced by Nargo.
 #
 # Usage:
-#   ./scripts/ultrahonk.sh [all|build|prove|verify|solidity|clean] [package ...]
+#   ./scripts/ultrahonk.sh [all|build|prove|verify|solidity|avm|avm-split|clean] [package ...]
 #
 # If no package is given, every binary package in circuit/ is used.
 #
@@ -16,12 +16,16 @@
 #                      | noir-rollup | noir-rollup-no-zk | starknet | starknet-no-zk
 #                      (default: evm, so proofs match the generated Solidity verifier)
 #   OUT_DIR            output directory (default: artifacts/ultrahonk)
+#   PUYA_SOL_BIN       puya-sol binary (default: ../../other/puya-sol/build/puya-sol)
+#   PUYA_BIN           puya backend (default: ../../other/puya-sol/puya/.venv/bin/puya)
 #
 # Examples:
 #   ./scripts/ultrahonk.sh all
 #   ./scripts/ultrahonk.sh prove spend_2x2
 #   ./scripts/ultrahonk.sh verify deposit
 #   ./scripts/ultrahonk.sh solidity deposit
+#   ./scripts/ultrahonk.sh avm deposit
+#   ./scripts/ultrahonk.sh avm-split deposit
 #   BB_VERIFIER_TARGET=noir-recursive ./scripts/ultrahonk.sh prove spend_2x2
 #
 set -euo pipefail
@@ -31,6 +35,9 @@ CIRCUIT_DIR="$ROOT/circuit"
 OUT_DIR="${OUT_DIR:-$ROOT/artifacts/ultrahonk}"
 BB_BIN="${BB_BIN:-bb}"
 BB_VERIFIER_TARGET="${BB_VERIFIER_TARGET:-evm}"
+PUYA_SOL_BIN="${PUYA_SOL_BIN:-$ROOT/../../other/puya-sol/build/puya-sol}"
+PUYA_BIN="${PUYA_BIN:-$ROOT/../../other/puya-sol/puya/.venv/bin/puya}"
+AVM_MAX_PROGRAM_BYTES=16384
 
 # bbup installs to ~/.bb without necessarily updating the current shell's PATH.
 if [ "$BB_BIN" = "bb" ] && ! command -v bb >/dev/null 2>&1 && [ -x "$HOME/.bb/bb" ]; then
@@ -38,7 +45,7 @@ if [ "$BB_BIN" = "bb" ] && ! command -v bb >/dev/null 2>&1 && [ -x "$HOME/.bb/bb
 fi
 
 usage() {
-  sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -148,6 +155,83 @@ solidity_one() {
     -o "$dir/Verifier.sol"
 }
 
+check_avm_sizes() {
+  local dir="$1" file size
+  for file in "$dir"/*.approval.bin; do
+    [ -f "$file" ] || continue
+    size="$(wc -c < "$file")"
+    echo "==> AVM program $(basename "$file"): $size bytes"
+    if [ "$size" -gt "$AVM_MAX_PROGRAM_BYTES" ]; then
+      echo "warning: $(basename "$file") is $size bytes, over the $AVM_MAX_PROGRAM_BYTES-byte AVM limit" >&2
+    fi
+  done
+}
+
+require_puya() {
+  [ -x "$PUYA_SOL_BIN" ] \
+    || die "puya-sol not found at '$PUYA_SOL_BIN'. Set PUYA_SOL_BIN or build ../../other/puya-sol."
+  [ -x "$PUYA_BIN" ] \
+    || die "puya not found at '$PUYA_BIN'. Set PUYA_BIN or run 'uv sync --frozen' in ../../other/puya-sol/puya."
+}
+
+avm_one() {
+  local pkg="$1" base dir
+  base="$(package_dir "$pkg")"
+  dir="$base/avm"
+
+  require_puya
+  solidity_one "$pkg"
+  [ -f "$base/Verifier.sol" ] \
+    || die "no Solidity verifier for '$pkg' (AVM compilation currently requires BB_VERIFIER_TARGET=evm)"
+
+  mkdir -p "$dir"
+  echo "==> AVM compile: $pkg"
+  "$PUYA_SOL_BIN" \
+    --source "$base/Verifier.sol" \
+    --output-dir "$dir" \
+    --puya-path "$PUYA_BIN" \
+    --no-output-logs
+
+  check_avm_sizes "$dir"
+}
+
+avm_split_one() {
+  local pkg="$1" base dir status
+  base="$(package_dir "$pkg")"
+  dir="$base/avm-split"
+
+  require_puya
+  solidity_one "$pkg"
+  [ -f "$base/Verifier.sol" ] \
+    || die "no Solidity verifier for '$pkg' (AVM compilation currently requires BB_VERIFIER_TARGET=evm)"
+
+  mkdir -p "$dir"
+  python3 "$ROOT/scripts/split_honk_verifier.py" \
+    "$base/Verifier.sol" \
+    "$base/Verifier.split.sol"
+
+  echo "==> AVM compile (split verifier): $pkg"
+  set +e
+  "$PUYA_SOL_BIN" \
+    --source "$base/Verifier.split.sol" \
+    --output-dir "$dir" \
+    --puya-path "$PUYA_BIN" \
+    --delegatable \
+    --link-library RelationsLib \
+    --link-library ZKTranscriptLib \
+    --no-output-logs
+  status=$?
+  set -e
+
+  if [ "$status" -eq 139 ]; then
+    die "puya-sol crashed in --delegatable. This build has a known dynamic-array codec bug; apply scripts/patches/puya-sol-avm-split.patch to ../../other/puya-sol and rebuild. See README."
+  elif [ "$status" -ne 0 ]; then
+    die "puya-sol failed with exit code $status"
+  fi
+
+  check_avm_sizes "$dir"
+}
+
 clean_one() {
   local pkg="$1" dir
   dir="$(package_dir "$pkg")"
@@ -197,6 +281,16 @@ main() {
     solidity)
       for pkg in "${packages[@]}"; do
         solidity_one "$pkg"
+      done
+      ;;
+    avm)
+      for pkg in "${packages[@]}"; do
+        avm_one "$pkg"
+      done
+      ;;
+    avm-split)
+      for pkg in "${packages[@]}"; do
+        avm_split_one "$pkg"
       done
       ;;
     clean)

@@ -1,0 +1,36 @@
+From 204a0a4d53bec6d8ce4b0e7f6f9e1c47a3b0e6a1 Mon Sep 17 00:00:00 2001
+From: pq-privacy <noreply@example.com>
+Date: Tue, 3 Nov 2026 11:10:00 +0000
+Subject: [PATCH] fix: avoid EVM storage runtime for pure libraries
+
+`--delegatable` emits the EVM-slot storage runtime for libraries even when
+they have no storage. With a calldata dynamic array the dynamic-array codec
+misclassifies the array as storage and crashes in
+EvmSlotCodec::emitDynamicArrayCodec.
+
+Emit the storage runtime only for libraries that actually have slot access.
+This is needed to link the UltraHonk RelationsLib/ZKTranscriptLib into
+separate AVM apps.
+---
+ src/builder/contract/AWSTBuilder.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/builder/contract/AWSTBuilder.cpp b/src/builder/contract/AWSTBuilder.cpp
+index 0f655103bf..05f1c2c2a1 100644
+--- a/src/builder/contract/AWSTBuilder.cpp
++++ b/src/builder/contract/AWSTBuilder.cpp
+@@ -926,7 +926,11 @@ std::shared_ptr<awst::Contract> AWSTBuilder::translateContract(
+ 		|| (_contract.isLibrary() && m_session.profile.delegatable)
+ 		|| std::any_of(analysis.callablesWithStorageSlotAccess.begin(), analysis.callablesWithStorageSlotAccess.end(),
+ 			[&](auto id) { return !analysis.hasReachabilityGraphs || analysis.reachableCallableIds.contains(id); }));
+-	auto awstContract = translator.build(_contract, storagePlan, runtime);
++	// A pure/view library with no storage does not need the EVM-slot storage
++	// runtime. Emitting it for such a library crashes in the dynamic-array
++	// codec (a calldata array is mistaken for a storage array).
++	bool const emitStorageRuntime = runtime && (storagePlan.needsDispatch() || !_contract.isLibrary());
++	auto awstContract = translator.build(_contract, storagePlan, emitStorageRuntime);
+ 
+ 	// Collect dispatch subroutines as root nodes so library
+ 	// subroutines can resolve them via SubroutineID.
+-- 
+2.43.0
