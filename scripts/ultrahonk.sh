@@ -6,7 +6,7 @@
 # on ProveKit artifacts; it only uses the ACIR/witness files produced by Nargo.
 #
 # Usage:
-#   ./scripts/ultrahonk.sh [all|build|prove|verify|solidity|avm|avm-split|clean] [package ...]
+#   ./scripts/ultrahonk.sh [all|build|prove|verify|solidity|avm|avm-split|avm-staged|clean] [package ...]
 #
 # If no package is given, every binary package in circuit/ is used.
 #
@@ -26,6 +26,7 @@
 #   ./scripts/ultrahonk.sh solidity deposit
 #   ./scripts/ultrahonk.sh avm deposit
 #   ./scripts/ultrahonk.sh avm-split deposit
+#   ./scripts/ultrahonk.sh avm-staged deposit
 #   BB_VERIFIER_TARGET=noir-recursive ./scripts/ultrahonk.sh prove spend_2x2
 #
 set -euo pipefail
@@ -232,6 +233,71 @@ avm_split_one() {
   check_avm_sizes "$dir"
 }
 
+# Libraries the staged verifier links into their own apps.
+AVM_STAGED_LIBRARIES=(AvmLoadLib AvmSumcheckLib AvmRelationsLib AvmShpleminiLib AvmConsistencyLib AvmMsmLib)
+# 4 KiB scratch slots of EVM memory per app call. The proof stage holds the
+# parsed proof (12 KiB) and the transcript at once; the default 5 is too few.
+AVM_STAGED_MEMORY_SLOTS=12
+# Opcode budget each verifier stage requests up front (op-up inner calls).
+# Measured for LOG_N 16 with 6 sumcheck rounds, 80 consistency terms and 20
+# MSM points per call, plus ~10% headroom. A group can pool about 185k.
+AVM_STAGED_BUDGETS=(
+  verifyLoad:150000
+  verifyTranscript:110000
+  'verifySumcheckRounds(uint256):125000'
+  verifySumcheckRelations:60000
+  verifyShpleminiPrepare:165000
+  'verifyConsistency(uint256):145000'
+  'verifyMsm(uint256):150000'
+  verifyFinalize:50000
+)
+
+avm_staged_one() {
+  local pkg="$1" base dir status lib
+  base="$(package_dir "$pkg")"
+  dir="$base/avm-staged"
+
+  require_puya
+  solidity_one "$pkg"
+  [ -f "$base/Verifier.sol" ] \
+    || die "no Solidity verifier for '$pkg' (AVM compilation currently requires BB_VERIFIER_TARGET=evm)"
+
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  python3 "$ROOT/scripts/avm_honk_verifier.py" \
+    "$base/Verifier.sol" \
+    "$base/Verifier.avm.sol"
+
+  local link_args=() budget
+  for lib in "${AVM_STAGED_LIBRARIES[@]}"; do
+    link_args+=(--link-library "$lib")
+  done
+  for budget in "${AVM_STAGED_BUDGETS[@]}"; do
+    link_args+=(--ensure-budget "$budget")
+  done
+
+  echo "==> AVM compile (staged verifier): $pkg"
+  set +e
+  "$PUYA_SOL_BIN" \
+    --source "$base/Verifier.avm.sol" \
+    --output-dir "$dir" \
+    --puya-path "$PUYA_BIN" \
+    --delegatable \
+    "${link_args[@]}" \
+    --evm-memory-slots "$AVM_STAGED_MEMORY_SLOTS" \
+    --no-output-logs
+  status=$?
+  set -e
+
+  if [ "$status" -eq 139 ]; then
+    die "puya-sol crashed in --delegatable. Apply scripts/patches/puya-sol-avm-split.patch to ../../other/puya-sol and rebuild. See README."
+  elif [ "$status" -ne 0 ]; then
+    die "puya-sol failed with exit code $status"
+  fi
+
+  check_avm_sizes "$dir"
+}
+
 clean_one() {
   local pkg="$1" dir
   dir="$(package_dir "$pkg")"
@@ -291,6 +357,11 @@ main() {
     avm-split)
       for pkg in "${packages[@]}"; do
         avm_split_one "$pkg"
+      done
+      ;;
+    avm-staged)
+      for pkg in "${packages[@]}"; do
+        avm_staged_one "$pkg"
       done
       ;;
     clean)

@@ -8,7 +8,8 @@ A Cargo workspace containing:
   prints the public inputs using ProveKit 1.0.3.
 - `algorand/` — a Puya TypeScript UTXO state contract and LocalNet e2e tests.
 - `scripts/ultrahonk.sh` — an optional Barretenberg UltraHonk build/prove path
-  that also emits Solidity verifiers. It does not use or change the ProveKit
+  that also emits Solidity verifiers and a staged AVM verifier tested on
+  LocalNet. It does not use or change the ProveKit
   artifacts.
 
 ## Circuits
@@ -427,8 +428,8 @@ venv is missing, create it from the pinned submodule:
 (cd ../../other/puya-sol/puya && uv sync --frozen)
 ```
 
-The checked-out `puya-sol` build crashes in `--delegatable` when translating a
-library with an external function. `scripts/patches/puya-sol-avm-split.patch`
+The checked-out `puya-sol` build crashes in `--delegatable` (both `avm-split`
+and `avm-staged`) when translating a library with an external function. `scripts/patches/puya-sol-avm-split.patch`
 contains the one-file fix (skip the EVM storage runtime for pure libraries).
 Apply it and rebuild:
 
@@ -442,17 +443,79 @@ Outputs go to `artifacts/ultrahonk/<package>/avm/` and
 `artifacts/ultrahonk/<package>/avm-split/` respectively, including TEAL, ARC-56,
 bytecode, `options.json`, and `artifact-manifest.json`.
 
-There is still a runtime blocker: the verifier ABI takes the proof as one
-`bytes` value, but AVM values are capped at 4,096 bytes and the EVM-target
-proofs are 7,232 bytes (`deposit`) and 8,768 bytes (`spend_2x2`/`withdraw`).
-Puya warns `extract3 buffer overflow; will fail at runtime if reached` for the
-proof-decoding paths. So the split build fits the 16 KiB program limit, but it
-is not deployable as-is until the proof is passed in chunks or through boxes and
-`loadProof` is changed to consume that representation. The constant-`bzero`
-warning needs the same runtime review.
+The split build only fits the program-size limit; it cannot verify a proof.
+The proof (7,232 bytes for `deposit`, 8,768 for `spend_2x2`/`withdraw`) is over
+the 4,096-byte AVM value and argument limits, the linked libraries pass the
+12 KiB parsed proof and the ~3 KiB transcript through ABI arguments and return
+logs (capped at 4,096 and 1,024 bytes), and the verifier's ~400 field
+inversions alone cost millions of opcodes. The staged build below is the one
+that verifies on-chain.
 
-Generated files under `artifacts/ultrahonk/` are ignored by git. The existing
-ProveKit workflow and `artifacts/*.pkp`/`*.pkv` files are untouched.
+### Staged AVM verifier
+
+```sh
+./scripts/ultrahonk.sh avm-staged
+mise run ultrahonk-avm-staged
+```
+
+`avm-staged` keeps Barretenberg's generated verification key and libraries
+(`FrLib`, `ZKTranscriptLib`, `RelationsLib`, ...) unchanged and replaces its
+`BaseZKHonkVerifier`/`HonkVerifier` contracts with
+`scripts/avm/HonkVerifierAvm.sol` (spliced in by
+`scripts/avm_honk_verifier.py`, which refuses a generated layout it was not
+written against). The verification math is Barretenberg's, adapted to the AVM:
+
+- **State in boxes.** The proof arrives in three calldata chunks and is parsed
+  into contract storage; every stage reads and writes storage, so nothing large
+  crosses an ABI boundary.
+- **One app per stage.** Each stage is a library linked with
+  `--link-library`; it runs as a delegate copy against the verifier's storage
+  through a `storage` reference. Every program is under 16 KiB (the largest,
+  `AvmRelationsLib` with Barretenberg's relations inlined, is 15,114 bytes).
+- **Batched inversions.** Every stage inverts all of its field elements with
+  one modexp (Montgomery's trick), about 17k opcodes, instead of one each.
+  The small-subgroup IPA check also skips the inversions of denominators whose
+  Lagrange coefficient is zero (sound because `r^256 != 1` is checked first).
+- **One group per call.** Each stage requests its own op-ups (`--ensure-budget`)
+  and stays within one group's pooled budget (~185k opcodes).
+
+Verification is a sequence of app calls; resumable stages are repeated until
+`stage()` advances, and `verified()` reports the result:
+
+| Call | Work | Opcodes (LOG_N 16) |
+|---|---|---:|
+| `verifyLoad(proof0, proof1, proof2)` | parse and store the proof | 133k |
+| `verifyTranscript(publicInputs)` | Fiat-Shamir transcript | 93k |
+| `verifySumcheckRounds(6)` × 3 | public input delta, sumcheck rounds | ≤ 109k |
+| `verifySumcheckRelations()` | relation accumulation, final sumcheck check | 52k |
+| `verifyShpleminiPrepare()` | Shplemini MSM scalars | 149k |
+| `verifyConsistency(80)` × 2 | small-subgroup IPA consistency | ≤ 128k |
+| `verifyMsm(20)` × 3 | batch MSM | ≤ 130k |
+| `verifyFinalize()` | pairing check | 41k |
+
+`deposit` (LOG_N 12) needs 11 calls; `spend_2x2` and `withdraw` need 13. Each
+call is grouped with zero-fee padding app calls for box I/O quota and pays for
+its op-up inner transactions.
+
+The verifier holds one verification at a time: `verifyLoad` starts over, and a
+failed check reverts its call and leaves the stage where it was.
+
+The LocalNet test deploys the six stage libraries and the verifier, verifies the
+real proof, and checks that a tampered proof and mismatched public inputs are
+rejected:
+
+```sh
+./scripts/ultrahonk.sh prove deposit
+./scripts/ultrahonk.sh avm-staged deposit
+algokit localnet start
+cd algorand
+pnpm test:honk                          # deposit
+HONK_PACKAGE=withdraw pnpm test:honk    # any built package
+```
+
+`algorand/test/delegatable.ts` deploys `--delegatable` apps the way puya-sol's
+own harness does: a fresh creator creates the app, publishes its runtime program
+into the `__cp_$delegate` box, and is then rekeyed to the app.
 
 Generated files under `artifacts/ultrahonk/` are ignored by git. The existing
 ProveKit workflow and `artifacts/*.pkp`/`*.pkv` files are untouched.

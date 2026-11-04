@@ -8,6 +8,7 @@
     "build:client": "pnpm build:contract && algosdk-future .artifacts/UtxoState.arc56.json -o generated/UtxoStateClient.ts --app-client-import-path @algosdk/future --composer-import-path @algosdk/future",
     "test": "pnpm build:client && vitest run",
     "test:e2e": "pnpm build:client && vitest run test/utxo_state.e2e.test.ts",
+    "test:honk": "vitest run test/honk_verifier.e2e.test.ts",
     "localnet:start": "algokit localnet start"
   },
   "keywords": [],
