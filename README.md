@@ -382,6 +382,32 @@ Example sizes for `deposit`:
 `spend_2x2` and `withdraw` produce 16,256 and 16,255-byte main programs. All are
 under 16 KiB, though the main program has only ~130 bytes of headroom.
 
+#### Comparison with EVM bytecode
+
+For reference, deployed `HonkVerifier` bytecode sizes from solc 0.8.30
+(standard pipeline; `--via-ir` fails with "stack too deep" on this verifier):
+
+| Package | No optimizer | Optimizer (`runs=1`) |
+|---|---:|---:|
+| `deposit` | 24,010 | 17,181 |
+| `spend_2x2` | 24,012 | 17,183 |
+| `withdraw` | 24,011 | 17,182 |
+
+On EVM, `RelationsLib` and `ZKTranscriptLib` are fully inlined because all
+their functions are `internal`. So the numbers above are the whole verifier,
+measured against the 24,576-byte EIP-170 limit. Compared with `deposit` on AVM:
+
+| Target | Bytes | Limit |
+|---|---:|---|
+| EVM, optimized | 17,181 | 24,576 |
+| EVM, unoptimized | 24,010 | 24,576 |
+| AVM, single program (`avm`) | 28,089 | 16,384 (over) |
+| AVM, split total (`avm-split`, 3 apps) | 37,621 | 16,384 per app |
+
+The single AVM program is about 1.6× the optimized EVM bytecode. The split
+build is about 2.2× in total because each library app duplicates shared code and
+ABI encoding/decoding.
+
 Deployment is now multi-app: deploy `RelationsLib` and `ZKTranscriptLib` first,
 then deploy `HonkVerifier` with the `TMPL_LIB_RelationsLib` and
 `TMPL_LIB_ZKTranscriptLib` template values set to the two library app IDs.
