@@ -1,15 +1,49 @@
 # ProveKit 1.0.3 privacy-pool UTXO demo
 
-A Cargo workspace containing:
+## Protocol Overview
 
-- `circuit/` — a Noir workspace with reusable spend, deposit, and withdrawal
-  logic plus concrete entry points.
-- `host/` — a Rust binary that generates sample witnesses, proves, verifies, and
-  prints the public inputs using ProveKit 1.0.3.
-- `algorand/` — a Puya TypeScript UTXO state contract and LocalNet e2e tests.
-- `scripts/ultrahonk.sh` — an optional Barretenberg UltraHonk build/prove path
-  that also emits Solidity verifiers. It does not use or change the ProveKit
-  artifacts.
+> [!NOTE]
+> This section provides an overview of the end-goal state of the protocol. The protocol is a work-in-progress and not all features are implemented.
+
+This is a PQ-resilient privacy protocol that uses ZK SNARKs for preserving privacy.
+
+Each transactions involves two ZK proofs:
+
+1. ProveKit: A Spartan + WHIR-based ZK SNARK
+2. UltraHonk: A PLONK-ish ZK SNARK
+
+To transact, the client proves both SNARKs locally and then sends the proofs to a TEE. The TEE verifies the PQ ProveKit proof and then sends a transaction to the Algorand contract. The UltraHonk proof is verified on-chain.
+
+### Why ProveKit
+
+ProveKit was chosen because it is a production-ready framework for PQ SNARKs with very fast proving times. This means it's possible to prove on edge devices without needing to rely or trust a 3rd-party proving service.
+
+### Why UltraHonk
+
+An ECC-based SNARK framework was chosen because ProveKit proofs are too large for blockchain verification, thus we need a blockchain-friendly SNARK framework that can be verified on-chain. This adds redundancy to ProveKit and the TEE while also removing the need to rely on the TEE for trust assumptions. UltraHonk specifically is supported by the same frontend as ProveKit, noir, and also has fast proving times supported on edge device (i.e. WASM and mobile).
+
+### Why TEE
+
+ProveKit proofs are too big to verify on-chain, so we need an off-chain verifier. TEEs help minimize the trust needed in the off-chain service. See more about trust in the following section.
+
+### Trust Assumptions
+
+> [!IMPORTANT]
+> This section goes over the trust assumptions in specific entities, not the soundness assumptions of the underlying primitives and software.
+
+#### Trust Assumptions Before Q-Day
+
+While we can still assume ECC is not broken, this protocol's trust assumptions are based on the [Aztec Ignition universal setup](https://github.com/AztecProtocol/ignition-verification). If you trust that at least one participant was honest during that ceremony, the verifier can be trusted. On-chain verification of the ultrahonk proofs ensure that all transactions are valid without needing to rely on the ProveKit proof or TEE.
+
+It should be noted that even before known q-day the protocol still requires both proofs to verify. This adds redundancy and helps protect against quantum attacks before they are publicly known.
+
+#### Trust Assumptions After Q-Day
+
+If/when ECC is broken we can no longer trust the soundness of UltraHonk. This means a malicious proof could be used to mint tokens out of thin air. At this point, we must rely on the ProveKit proofs. Since the ProveKit verification is done in the TEE, the trust assumptions of the protocol shift to the trust assumptions of the TEE. The two parties we must trust for TEEs are the hardware manufacturers that hold the attestation keys (i.e. Intel/AMD) and anyone that has physical access to the hardware (i.e. datacenters). This specific protocol uses Phala. More information about Phala trust verification can be seen here: <https://docs.phala.com/phala-cloud/attestation/trust-center-verification>.
+
+##### TEE PQ Assumption
+
+It should be noted that TEEs today are NOT PQ-secure. The underlying assumption of this protocol is that by the time ECC is broken the TEE attestation processes used will be PQ-secure. This also means that TEE verification must happen off-chain
 
 ## Circuits
 
@@ -56,15 +90,19 @@ A spend proves all of the following:
    different tree epochs can be spent together.
 2. The prover knows the owner secret for each input note.
 3. The two public `nullifiers` are correctly derived:
+
    ```text
    nullifier = Poseidon2::t3([DOMAIN_NULLIFIER, spend_secret, note_leaf])[0]
    ```
+
 4. The two public `output_leaves` commit to the private receiver, amount, and
    blinding of each output.
 5. Value conservation holds:
+
    ```text
    in_amount[0] + in_amount[1] == out_amount[0] + out_amount[1] + fee
    ```
+
 6. All amounts and the fee are `u64` values.
 7. The two input nullifiers are distinct, and the two output leaves differ.
 
