@@ -5,7 +5,6 @@ import {
   BoxMap,
   bytes,
   Global,
-  GlobalState,
   gtxn,
   itxn,
   TransactionType,
@@ -19,9 +18,9 @@ import { Uint256 } from "@algorandfoundation/algorand-typescript/arc4";
 export class UtxoState extends PoseidonBn254RotatingTree {
   nullifiers = BoxMap<Uint256, bytes<0>>({ keyPrefix: "n" });
 
-  // Account authorized to submit state-changing calls. It is supplied at create
+  // Accounts authorized to submit state-changing calls. It is supplied at bootstrap
   // time and can be rotated by the current sender without changing ownership.
-  sender = GlobalState<Account>({ key: "s" });
+  senders = BoxMap<Account, bytes<0>>({ keyPrefix: "s" });
 
   private maybeCoverFee(coverageAmount: uint64) {
     // Don't do anything if...
@@ -71,24 +70,24 @@ export class UtxoState extends PoseidonBn254RotatingTree {
     }
   }
 
-  /**
-   * Initialize the authorized sender at create time. The sender is deliberately
-   * independent of the creator, which may be a different relayer account.
-   */
-  createApplication(sender: Account) {
-    assert(sender !== Global.zeroAddress, "Sender cannot be zero address");
-    this.sender.value = sender;
-  }
-
-  bootstrapMerkleTree() {
+  bootstrap(senders: Account[]) {
+    assert(
+      Txn.sender === Global.creatorAddress,
+      "must be bootstrapped by creator",
+    );
     assert(!this.zeroHashes.exists, "Merkle tree already initialized");
-    this.bootstrap();
+
+    for (const sender of senders) {
+      this.senders(sender).create();
+    }
+
+    this.bootstrapTree();
   }
 
-  /** Assert that the transaction was submitted by the currently authorized sender. */
+  /** Assert that the transaction was submitted by an authorized sender. */
   assertSender() {
     assert(
-      Txn.sender === this.sender.value,
+      this.senders(Txn.sender).exists,
       "txn must be sent from authorized sender",
     );
   }
@@ -99,8 +98,8 @@ export class UtxoState extends PoseidonBn254RotatingTree {
    */
   rotateSender(newSender: Account) {
     this.assertSender();
-    assert(newSender !== Global.zeroAddress, "Sender cannot be zero address");
-    this.sender.value = newSender;
+    this.senders(Txn.sender).delete();
+    this.senders(newSender).create();
   }
 
   /**

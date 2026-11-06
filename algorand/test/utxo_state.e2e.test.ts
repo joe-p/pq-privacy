@@ -29,12 +29,10 @@ async function deployApp(funding = 5_000_000n): Promise<DeployedApp> {
   // the app's fee-coverage path, so the sender never needs its own balance.
   const sender = await localnet.generateAccount({ fund: 0n });
 
-  const { appClient, appAddress } =
-    await UtxoStateClient.create.createApplication({
-      algod: localnet.algod,
-      sender: creator,
-      args: { sender: sender.address.toString() },
-    });
+  const { appClient, appAddress } = await UtxoStateClient.create.bare({
+    algod: localnet.algod,
+    sender: creator,
+  });
 
   // The app account pays the MBR for the tree boxes and nullifier boxes.
   await localnet
@@ -53,8 +51,19 @@ async function deployApp(funding = 5_000_000n): Promise<DeployedApp> {
 async function bootstrap(
   appClient: UtxoStateClient,
   creator: DeployedApp["creator"],
+  senders: DeployedApp["sender"][],
 ) {
-  await appClient.call.bootstrapMerkleTree({ sender: creator });
+  await appClient.call.bootstrap({
+    sender: creator,
+    args: {
+      senders: senders.map((sender) => sender.address.toString()),
+    },
+  });
+}
+
+async function senderKeys(appClient: UtxoStateClient): Promise<string[]> {
+  const boxes = await appClient.state.box();
+  return boxes.maps.senders.map((entry) => entry.key);
 }
 
 async function rotateSender(
@@ -267,7 +276,7 @@ describe("UtxoState e2e", () => {
   it("bootstraps the tree and seeds the empty root", async () => {
     const { appClient, creator, sender } = await deployApp();
 
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
 
     const state = await appClient.state.global();
     expect(state.keys.treeIndex).toBe(0n);
@@ -306,7 +315,7 @@ describe("UtxoState e2e", () => {
   it("keeps the empty root unchanged when appending a zero leaf", async () => {
     const { appClient, creator, sender } = await deployApp();
 
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
     const emptyRoot = await lastRoot(appClient);
 
     await deposit(appClient, creator, sender, {
@@ -327,16 +336,44 @@ describe("UtxoState e2e", () => {
 
   it("rejects bootstrapping an already initialized tree", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
 
-    await expect(bootstrap(appClient, creator)).rejects.toThrow(
+    await expect(bootstrap(appClient, creator, [sender])).rejects.toThrow(
       /Merkle tree already initialized/,
     );
   });
 
+  it("rejects bootstrapping from an account other than the creator", async () => {
+    const { appClient, sender } = await deployApp();
+    const other = await localnet.generateAccount({ fund: 1_000_000n });
+
+    await expect(bootstrap(appClient, other, [sender])).rejects.toThrow(
+      /must be bootstrapped by creator/,
+    );
+  });
+
+  it("authorizes every sender supplied at bootstrap", async () => {
+    const { appClient, creator, sender } = await deployApp();
+    const secondSender = await localnet.generateAccount({ fund: 0n });
+    await bootstrap(appClient, creator, [sender, secondSender]);
+
+    expect(await senderKeys(appClient)).toEqual(
+      expect.arrayContaining([
+        sender.address.toString(),
+        secondSender.address.toString(),
+      ]),
+    );
+
+    await deposit(appClient, creator, secondSender, {
+      amount: 100_000n,
+      outputLeaf: 15n,
+    });
+    expect((await appClient.state.global()).keys.treeIndex).toBe(1n);
+  });
+
   it("records nullifiers and appends output leaves", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
 
     const emptyRoot = await lastRoot(appClient);
     const nullifiers = [11n, 12n];
@@ -365,7 +402,7 @@ describe("UtxoState e2e", () => {
 
   it("rejects a nullifier that has already been spent", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
 
     const nullifiers = [21n, 22n];
     await deposit(appClient, creator, sender, {
@@ -389,7 +426,7 @@ describe("UtxoState e2e", () => {
 
   it("rejects a root that is not in the recent-root cache", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
 
     await expect(
       spend(appClient, sender, {
@@ -402,7 +439,7 @@ describe("UtxoState e2e", () => {
 
   it("accepts a sealed epoch root after rotation", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
 
     await deposit(appClient, creator, sender, {
       amount: 200_000n,
@@ -436,7 +473,7 @@ describe("UtxoState e2e", () => {
 
   it("spends notes from different epochs with one root per input", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
 
     await deposit(appClient, creator, sender, {
       amount: 300_000n,
@@ -474,7 +511,7 @@ describe("UtxoState e2e", () => {
 
   it("rejects a sealed root presented with the wrong epoch", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
 
     await deposit(appClient, creator, sender, {
       amount: 500n,
@@ -498,7 +535,7 @@ describe("UtxoState e2e", () => {
 
   it("rejects mismatched root and epoch counts", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
     const root = await lastRoot(appClient);
 
     await expect(
@@ -522,7 +559,7 @@ describe("UtxoState e2e", () => {
 
   it("withdraws from a sealed epoch root after rotation", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
 
     await deposit(appClient, creator, sender, {
       amount: 400_000n,
@@ -549,7 +586,7 @@ describe("UtxoState e2e", () => {
 
   it("rejects spends from an account other than the authorized sender", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
 
     const other = await localnet.generateAccount({ fund: 1_000_000n });
 
@@ -564,18 +601,14 @@ describe("UtxoState e2e", () => {
 
   it("lets the current sender rotate the sender role", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
 
-    expect((await appClient.state.global()).keys.sender).toBe(
-      sender.address.toString(),
-    );
+    expect(await senderKeys(appClient)).toEqual([sender.address.toString()]);
 
     // The zero-balance sender hands off to the creator, with the creator
     // sponsoring the group fee for this non-fee-covering call.
     await rotateSender(appClient, sender, creator, creator);
-    expect((await appClient.state.global()).keys.sender).toBe(
-      creator.address.toString(),
-    );
+    expect(await senderKeys(appClient)).toEqual([creator.address.toString()]);
 
     const other = await localnet.generateAccount({ fund: 1_000_000n });
     await expect(rotateSender(appClient, other, sender)).rejects.toThrow(
@@ -585,7 +618,7 @@ describe("UtxoState e2e", () => {
 
   it("rejects a fee that does not cover nullifier box storage", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
 
     await expect(
       spend(appClient, sender, {
@@ -599,7 +632,7 @@ describe("UtxoState e2e", () => {
 
   it("rejects fee coverage that does not cover the network fee", async () => {
     const { appClient, creator, sender, appAddress } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
 
     await deposit(appClient, creator, sender, {
       amount: 300_000n,
@@ -635,7 +668,7 @@ describe("UtxoState e2e", () => {
 
   it("appends a deposit note and only accepts deposits from the authorized sender", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
 
     const beforeRoot = await lastRoot(appClient);
     await deposit(appClient, creator, sender, {
@@ -665,7 +698,7 @@ describe("UtxoState e2e", () => {
 
   it("rejects a zero-value deposit", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
 
     await expect(
       deposit(appClient, creator, sender, { amount: 0n, outputLeaf: 63n }),
@@ -674,7 +707,7 @@ describe("UtxoState e2e", () => {
 
   it("rejects a deposit payment sent somewhere other than the app", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
     const other = await localnet.generateAccount({ fund: 0n });
 
     await expect(
@@ -688,7 +721,7 @@ describe("UtxoState e2e", () => {
 
   it("withdraws to a recipient, records nullifiers, and appends change", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
 
     await deposit(appClient, creator, sender, {
       amount: 500_000n,
@@ -718,7 +751,7 @@ describe("UtxoState e2e", () => {
 
   it("rejects a zero-value withdrawal", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
     const recipient = await localnet.generateAccount({ fund: 0n });
 
     await expect(
@@ -734,7 +767,7 @@ describe("UtxoState e2e", () => {
 
   it("rejects a withdrawal that exceeds tracked note liability", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
     await deposit(appClient, creator, sender, {
       amount: 100_000n,
       outputLeaf: 90n,
@@ -754,7 +787,7 @@ describe("UtxoState e2e", () => {
 
   it("tracks pool liability across spends and withdrawals with change", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
 
     await deposit(appClient, creator, sender, {
       amount: 1_000_000n,
@@ -790,7 +823,7 @@ describe("UtxoState e2e", () => {
     // the epoch box.
     const { appClient, creator, sender, appAddress } =
       await deployApp(1_300_000n);
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
 
     await deposit(appClient, creator, sender, {
       amount: 1_000_000n,
@@ -846,7 +879,7 @@ describe("UtxoState e2e", () => {
 
   it("rejects a withdrawal fee that does not cover nullifier box storage", async () => {
     const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator);
+    await bootstrap(appClient, creator, [sender]);
     await deposit(appClient, creator, sender, {
       amount: 100_000n,
       outputLeaf: 100n,
