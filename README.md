@@ -43,7 +43,9 @@ If/when ECC is broken we can no longer trust the soundness of UltraHonk. This me
 
 ##### TEE PQ Assumption
 
-It should be noted that TEEs today are NOT PQ-secure. The underlying assumption of this protocol is that by the time ECC is broken the TEE attestation processes used will be PQ-secure. This also means that TEE verification must happen off-chain
+It should be noted that TEEs today are NOT PQ-secure. The underlying assumption of this protocol is that by the time ECC is broken the TEE attestation processes used will be PQ-secure. This also means that TEE verification must happen off-chain.
+
+Intel's next Xeon generation will have PQ TDX attestation and Intel has committed to fully PQC by 2029 ([source](https://community.intel.com/t/post-quantum-signatures-for-sgx-tdx-dcap-attestation-planned-and-when/144115/2))
 
 ## Circuits
 
