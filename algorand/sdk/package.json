@@ -1,0 +1,52 @@
+{
+  "name": "algorand-ultrahonk-sdk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Prove and verify UltraHonk zero knowledge proofs for Algorand, using bb.js WASM and the algorand-ultrahonk verifier",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.11.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check-types": "tsc --noEmit",
+    "gen:artifacts": "tsx scripts/generate-artifacts.ts",
+    "check:artifacts": "tsx scripts/generate-artifacts.ts --check",
+    "test": "vitest run test/unit",
+    "test:localnet": "vitest run test/localnet",
+    "prove": "tsx bin/prove.ts",
+    "prepack": "pnpm build"
+  },
+  "dependencies": {
+    "@aztec-foundation/bb.js": "6.0.0",
+    "@noir-lang/noir_js": "1.0.0"
+  },
+  "peerDependencies": {
+    "@algosdk/future": "^0.14.0",
+    "algorand-ultrahonk": "^0.1.0",
+    "algosdk": "^3.9.0"
+  },
+  "devDependencies": {
+    "@algosdk/future": "^0.14.0",
+    "@types/node": "^25.0.1",
+    "algorand-ultrahonk": "file:../algorand-ultrahonk",
+    "algosdk": "^3.9.0",
+    "smol-toml": "^1.3.0",
+    "tsx": "^4",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  }
+}

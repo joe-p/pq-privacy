@@ -426,6 +426,54 @@ By default `BB_VERIFIER_TARGET=evm`, which uses the keccak transcript. For
 faster off-chain proving, set `BB_VERIFIER_TARGET=noir-recursive`. The e2e
 suite always runs the `evm` target.
 
+## Proving SDK (TypeScript, WASM)
+
+`algorand/sdk` is the client-side proving and verification SDK. It uses
+[`@aztec-foundation/bb.js`](https://www.npmjs.com/package/@aztec-foundation/bb.js)
+(Barretenberg compiled to WASM) with `@noir-lang/noir_js` for witness generation,
+and the `algorand-ultrahonk` AVM verifier for on-chain verification. It does not
+shell out to `nargo`, `bb`, or the Rust crates, so it runs in browsers and Node.
+
+The SDK bundles compiled ACIR artifacts and bb 6.0.0 `evm`-target verification
+keys for `deposit`, `spend_2x2` and `withdraw`, regenerated from `circuit/` with
+`mise run build:sdk-artifacts`. Proving always uses the `evm` verifier target, so
+proofs verify against the on-chain verifier.
+
+```ts
+import { buildVerificationGroup, circuits, createProver } from 'algorand-ultrahonk-sdk'
+
+const prover = await createProver({ threads: 1 })
+const proof = await prover.deposit(inputs)
+await prover.verifyLocal({ ...proof, verificationKey: circuits.deposit.vk })
+
+const { group, verifierAddress } = await buildVerificationGroup({
+  algod,
+  verificationKey: circuits.deposit.vk,
+  proof: proof.proof,
+  publicInputs: proof.publicInputs,
+  feePayer,
+})
+// Append application calls to `group`, then execute or simulate it.
+```
+
+Proofs are `{ proof: Uint8Array, publicInputs: Uint8Array }`, with public inputs
+as concatenated 32-byte big-endian words. `verifyLocal` is a fast pre-submit
+check; the security check is executing the verification group on chain, where
+`rejectionReason(error)` distinguishes a verifier assert from an
+infrastructure failure.
+
+```sh
+cd algorand
+pnpm install
+
+mise run test:sdk             # WASM proving, VK parity, local verification
+mise run test:sdk:localnet    # prove then execute/simulate against LocalNet
+mise run check:sdk-artifacts  # fail if circuits/ drifts from circuit/
+```
+
+See [`algorand/sdk/README.md`](algorand/sdk/README.md) for the API, browser
+notes (COOP/COEP, CRS caching) and the `bin/prove.ts` CLI.
+
 ### E2E tests
 
 The prove/verify tests are opt-in because they run real proofs. Both native
@@ -435,6 +483,7 @@ backends share the same suite through the `proving` crate:
 mise run test:zk:ultrahonk   # requires bb + nargo
 mise run test:zk:provekit    # requires provekit-cli
 mise run test:zk:algorand    # requires bb + nargo, Node deps, and LocalNet
+mise run test:sdk            # requires Node deps; no LocalNet
 mise run test:zk             # all of the above
 ```
 

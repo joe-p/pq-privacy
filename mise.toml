@@ -25,9 +25,25 @@ run = "cargo test -p e2e --test provekit -- --include-ignored"
 description = "Run the opt-in on-chain UltraHonk contract verification e2e tests against LocalNet"
 run = "cargo test -p e2e --test ultrahonk_contract -- --include-ignored"
 
+[tasks."build:sdk-artifacts"]
+description = "Regenerate the committed SDK circuit artifacts (ACIR + VK) with nargo 1.0.0 and bb 6.0.0"
+run = "cd algorand/sdk && pnpm gen:artifacts"
+
+[tasks."check:sdk-artifacts"]
+description = "Fail if the committed SDK circuit artifacts are out of date with circuit/"
+run = "cd algorand/sdk && pnpm check:artifacts"
+
+[tasks."test:sdk"]
+description = "Run the SDK unit tests (WASM proving, VK parity, local verification)"
+run = "cd algorand/sdk && pnpm test"
+
+[tasks."test:sdk:localnet"]
+description = "Run the SDK on-chain verification tests against LocalNet"
+run = "cd algorand/sdk && pnpm test:localnet"
+
 [tasks."test:zk"]
 description = "Run every opt-in ZK prove/verify e2e test"
-run = "mise run test:zk:ultrahonk && mise run test:zk:provekit && mise run test:zk:algorand"
+run = "mise run test:zk:ultrahonk && mise run test:zk:provekit && mise run test:zk:algorand && mise run test:sdk"
 
 [tasks.bench]
 description = "Benchmark witness + proof generation for both backends"

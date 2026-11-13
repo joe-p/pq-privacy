@@ -1,2 +1,6 @@
+packages:
+  - 'sdk'
 allowBuilds:
   esbuild: true
+  # Optional native accelerator for msgpackr; bb.js works without it.
+  msgpackr-extract: false
