@@ -1333,6 +1333,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "proving",
+ "serde_json",
  "toml",
 ]
 

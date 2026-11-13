@@ -13,17 +13,21 @@ run = "cargo run -p ultrahonk -- build"
 description = "Remove generated UltraHonk artifacts"
 run = "rm -rf artifacts/ultrahonk"
 
-[tasks."test:ultrahonk"]
+[tasks."test:zk:ultrahonk"]
 description = "Run the opt-in UltraHonk prove/verify e2e tests"
 run = "cargo test -p e2e --test ultrahonk -- --include-ignored"
 
-[tasks."test:provekit"]
+[tasks."test:zk:provekit"]
 description = "Run the opt-in ProveKit prove/verify e2e tests"
 run = "cargo test -p e2e --test provekit -- --include-ignored"
 
-[tasks."test:e2e"]
-description = "Run the opt-in prove/verify e2e tests for every backend"
-run = "cargo test -p e2e --test ultrahonk --test provekit -- --include-ignored"
+[tasks."test:zk:algorand"]
+description = "Run the opt-in on-chain UltraHonk contract verification e2e tests against LocalNet"
+run = "cargo test -p e2e --test ultrahonk_contract -- --include-ignored"
+
+[tasks."test:zk"]
+description = "Run every opt-in ZK prove/verify e2e test"
+run = "mise run test:zk:ultrahonk && mise run test:zk:provekit && mise run test:zk:algorand"
 
 [tasks.bench]
 description = "Benchmark witness + proof generation for both backends"

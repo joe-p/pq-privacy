@@ -13,7 +13,15 @@ use {
     toml::Value as TomlValue,
 };
 
-pub use proving::{repo_root, BackendKind, ToolchainStatus};
+mod verifier;
+
+pub use {
+    proving::{repo_root, BackendKind, ToolchainStatus},
+    verifier::{
+        ContractStatus, ContractVerifier, NativeVerifier, Receipt, Verifier, VerifierKind,
+        VerifyError,
+    },
+};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 static RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -96,6 +104,24 @@ pub fn ensure_toolchain(kind: BackendKind) -> Result<()> {
     Backend::from_kind(kind)?.ensure_toolchain()
 }
 
+/// Check every prerequisite for the on-chain contract verifier.
+pub fn contract_preflight() -> ContractStatus {
+    match ContractVerifier::discover() {
+        Ok(verifier) => verifier.check(),
+        Err(status) => status,
+    }
+}
+
+/// Return an error unless the on-chain contract verifier is ready.
+pub fn ensure_contract() -> Result<()> {
+    let status = contract_preflight();
+    if status.is_ready() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!("{status}"))
+    }
+}
+
 fn backend_for(kind: BackendKind, out_dir: &Path) -> Result<Backend> {
     let backend = Backend::from_kind(kind)?;
     backend.ensure_toolchain()?;
@@ -104,56 +130,196 @@ fn backend_for(kind: BackendKind, out_dir: &Path) -> Result<Backend> {
 
 /// Build, prove, verify, and check the public-input layout for one circuit.
 pub fn positive(kind: BackendKind, package_name: &str) -> Result<()> {
+    positive_with(kind, package_name, &[&NativeVerifier::new(kind)])
+}
+
+/// Build, prove, check the public-input layout, and verify with every verifier.
+pub fn positive_with(
+    kind: BackendKind,
+    package_name: &str,
+    verifiers: &[&dyn Verifier],
+) -> Result<()> {
     with_run_dir(&format!("{kind}-{package_name}"), |out_dir| {
         let backend = backend_for(kind, out_dir)?;
         let package = backend.find_package(package_name)?;
 
         let artifacts = backend.prove(&package, None)?;
-        backend.verify(&artifacts)?;
         assert_public_inputs(&package, &artifacts, &backend)?;
+
+        let receipts = expect_accepted(verifiers, &artifacts, "proof")?;
+        for (verifier, receipt) in verifiers.iter().zip(receipts) {
+            if verifier.kind() == VerifierKind::Contract {
+                match receipt.round {
+                    Some(round) if round > 0 => {}
+                    Some(round) => bail!(
+                        "contract verifier returned confirmed round {round} for {package_name}"
+                    ),
+                    None => {
+                        bail!("contract verifier returned no confirmed round for {package_name}")
+                    }
+                }
+            }
+        }
+
         Ok(())
     })
 }
 
 /// Prove a circuit, then check that a tampered proof is rejected.
 pub fn tampered_proof(kind: BackendKind, package_name: &str) -> Result<()> {
-    with_run_dir(
-        &format!("{kind}-{package_name}-tampered-proof"),
-        |out_dir| {
-            let (backend, _package, artifacts) = proved(kind, package_name, out_dir)?;
+    negative_with(
+        kind,
+        package_name,
+        "tampered-proof",
+        &[&NativeVerifier::new(kind)],
+        None,
+        "tampered proof",
+        |_backend, artifacts, _out_dir| {
             let tampered = tamper_file(&artifacts.proof, "proof.tampered")?;
-            let artifacts = Artifacts {
+            Ok(Artifacts {
                 proof: tampered,
-                ..artifacts
-            };
-            expect_rejected(&backend, &artifacts, "tampered proof")
+                ..artifacts.clone()
+            })
         },
     )
 }
 
-/// Prove a circuit, then check that tampered public inputs are rejected.
+/// Prove a circuit, then check that a tampered public-input file is rejected.
 pub fn tampered_public_inputs(kind: BackendKind, package_name: &str) -> Result<()> {
-    with_run_dir(
-        &format!("{kind}-{package_name}-tampered-public-inputs"),
-        |out_dir| {
-            let (backend, _package, artifacts) = proved(kind, package_name, out_dir)?;
-            let tampered = backend.tamper_public_inputs(&artifacts)?;
-            expect_rejected(&backend, &tampered, "tampered public inputs")
-        },
+    negative_with(
+        kind,
+        package_name,
+        "tampered-public-inputs",
+        &[&NativeVerifier::new(kind)],
+        None,
+        "tampered public inputs",
+        |backend, artifacts, _out_dir| backend.tamper_public_inputs(artifacts),
     )
 }
 
 /// Prove a circuit, then check that a tampered verification key is rejected.
 pub fn tampered_vk(kind: BackendKind, package_name: &str) -> Result<()> {
-    with_run_dir(&format!("{kind}-{package_name}-tampered-vk"), |out_dir| {
-        let (backend, _package, artifacts) = proved(kind, package_name, out_dir)?;
-        let tampered = tamper_file(&artifacts.vk, "verifier.tampered")?;
-        let artifacts = Artifacts {
-            vk: tampered,
-            ..artifacts
-        };
-        expect_rejected(&backend, &artifacts, "tampered verification key")
-    })
+    negative_with(
+        kind,
+        package_name,
+        "tampered-vk",
+        &[&NativeVerifier::new(kind)],
+        None,
+        "tampered verification key",
+        |_backend, artifacts, _out_dir| {
+            let tampered = tamper_file(&artifacts.vk, "verifier.tampered")?;
+            Ok(Artifacts {
+                vk: tampered,
+                ..artifacts.clone()
+            })
+        },
+    )
+}
+
+/// Prove a circuit, then check that every verifier rejects a proof with a
+/// bit flipped in the W1 commitment (proof word 10).
+pub fn tampered_proof_with(
+    kind: BackendKind,
+    package_name: &str,
+    verifiers: &[&dyn Verifier],
+    expected_contract_reason: &str,
+) -> Result<()> {
+    negative_with(
+        kind,
+        package_name,
+        "contract-tampered-proof",
+        verifiers,
+        Some(expected_contract_reason),
+        "tampered proof",
+        |_backend, artifacts, _out_dir| {
+            let tampered = tamper_word(&artifacts.proof, 10, "proof.tampered")?;
+            Ok(Artifacts {
+                proof: tampered,
+                ..artifacts.clone()
+            })
+        },
+    )
+}
+
+/// Prove a circuit, then check that every verifier rejects a public-input file
+/// with a bit flipped in its first word.
+pub fn tampered_public_inputs_with(
+    kind: BackendKind,
+    package_name: &str,
+    verifiers: &[&dyn Verifier],
+    expected_contract_reason: &str,
+) -> Result<()> {
+    negative_with(
+        kind,
+        package_name,
+        "contract-tampered-public-inputs",
+        verifiers,
+        Some(expected_contract_reason),
+        "tampered public inputs",
+        |_backend, artifacts, _out_dir| {
+            let public_inputs = artifacts
+                .public_inputs
+                .as_deref()
+                .context("UltraHonk artifacts have no public-input file")?;
+            let tampered = tamper_word(public_inputs, 0, "public_inputs.tampered")?;
+            Ok(Artifacts {
+                public_inputs: Some(tampered),
+                ..artifacts.clone()
+            })
+        },
+    )
+}
+
+/// Prove a circuit, then check that every verifier rejects a verification key
+/// with a bit flipped in its first commitment.
+pub fn mutated_vk_with(
+    kind: BackendKind,
+    package_name: &str,
+    verifiers: &[&dyn Verifier],
+    expected_contract_reason: &str,
+) -> Result<()> {
+    negative_with(
+        kind,
+        package_name,
+        "contract-mutated-vk",
+        verifiers,
+        Some(expected_contract_reason),
+        "mutated verification key",
+        |_backend, artifacts, _out_dir| {
+            let tampered = tamper_vk_commitment(&artifacts.vk, "verifier.tampered")?;
+            Ok(Artifacts {
+                vk: tampered,
+                ..artifacts.clone()
+            })
+        },
+    )
+}
+
+/// Prove a circuit, then check that every verifier rejects its proof under a
+/// different circuit's verification key.
+pub fn wrong_vk_with(
+    kind: BackendKind,
+    package_name: &str,
+    wrong_package_name: &str,
+    verifiers: &[&dyn Verifier],
+    expected_contract_reason: &str,
+) -> Result<()> {
+    negative_with(
+        kind,
+        package_name,
+        &format!("wrong-vk-{wrong_package_name}"),
+        verifiers,
+        Some(expected_contract_reason),
+        "wrong verification key",
+        |backend, artifacts, _out_dir| {
+            let wrong_package = backend.find_package(wrong_package_name)?;
+            let prepared = backend.prepare(&wrong_package, None)?;
+            Ok(Artifacts {
+                vk: prepared.vk,
+                ..artifacts.clone()
+            })
+        },
+    )
 }
 
 /// A spend whose input and output amounts do not balance.
@@ -250,11 +416,78 @@ fn proved(
     Ok((backend, package, artifacts))
 }
 
-fn expect_rejected(backend: &Backend, artifacts: &Artifacts, what: &str) -> Result<()> {
-    match backend.verify(artifacts) {
-        Ok(()) => bail!("{what} was accepted by verification"),
-        Err(_) => Ok(()),
+fn negative_with(
+    kind: BackendKind,
+    package_name: &str,
+    run_name: &str,
+    verifiers: &[&dyn Verifier],
+    expected_contract_reason: Option<&str>,
+    what: &str,
+    mutate: impl FnOnce(&Backend, &Artifacts, &Path) -> Result<Artifacts>,
+) -> Result<()> {
+    with_run_dir(&format!("{kind}-{package_name}-{run_name}"), |out_dir| {
+        let (backend, _package, artifacts) = proved(kind, package_name, out_dir)?;
+        let tampered = mutate(&backend, &artifacts, out_dir)?;
+        expect_rejected(verifiers, &tampered, expected_contract_reason, what)
+    })
+}
+
+fn expect_accepted(
+    verifiers: &[&dyn Verifier],
+    artifacts: &Artifacts,
+    what: &str,
+) -> Result<Vec<Receipt>> {
+    let mut receipts = Vec::with_capacity(verifiers.len());
+
+    for verifier in verifiers {
+        match verifier.verify(artifacts) {
+            Ok(receipt) => receipts.push(receipt),
+            Err(VerifyError::Rejected { reason }) => {
+                bail!("{what} was rejected by {}: {reason}", verifier.kind())
+            }
+            Err(VerifyError::Infrastructure { message }) => {
+                bail!(
+                    "{what}: {} infrastructure failure: {message}",
+                    verifier.kind()
+                )
+            }
+        }
     }
+
+    Ok(receipts)
+}
+
+fn expect_rejected(
+    verifiers: &[&dyn Verifier],
+    artifacts: &Artifacts,
+    expected_contract_reason: Option<&str>,
+    what: &str,
+) -> Result<()> {
+    for verifier in verifiers {
+        match verifier.verify(artifacts) {
+            Ok(_) => bail!("{what} was accepted by {}", verifier.kind()),
+            Err(VerifyError::Rejected { reason }) => {
+                if verifier.kind() == VerifierKind::Contract {
+                    let expected = expected_contract_reason
+                        .context("contract rejection has no expected reason")?;
+                    if !reason.contains(expected) {
+                        bail!(
+                            "{what} was rejected by {} for the wrong reason; expected {expected:?}: {reason}",
+                            verifier.kind()
+                        );
+                    }
+                }
+            }
+            Err(VerifyError::Infrastructure { message }) => {
+                bail!(
+                    "{what}: {} infrastructure failure: {message}",
+                    verifier.kind()
+                )
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn tamper_file(path: &Path, new_name: &str) -> Result<PathBuf> {
@@ -267,6 +500,46 @@ fn tamper_file(path: &Path, new_name: &str) -> Result<PathBuf> {
     let index = bytes.len() / 2;
     bytes[index] ^= 0x01;
 
+    write_tampered(path, new_name, &bytes)
+}
+
+fn tamper_word(path: &Path, word_index: usize, new_name: &str) -> Result<PathBuf> {
+    let mut bytes =
+        fs::read(path).map_err(|error| anyhow::anyhow!("reading {}: {error}", path.display()))?;
+    let offset = word_index.checked_mul(32).context("word index overflow")?;
+    let end = offset.checked_add(32).context("word index overflow")?;
+    if end > bytes.len() {
+        bail!(
+            "{} has {} bytes, too short for word {word_index}",
+            path.display(),
+            bytes.len()
+        );
+    }
+
+    bytes[end - 1] ^= 0x01;
+
+    write_tampered(path, new_name, &bytes)
+}
+
+fn tamper_vk_commitment(path: &Path, new_name: &str) -> Result<PathBuf> {
+    let mut bytes =
+        fs::read(path).map_err(|error| anyhow::anyhow!("reading {}: {error}", path.display()))?;
+    // Three 32-byte header words, then the first commitment's x coordinate.
+    let offset = 3 * 32 + 31;
+    if offset >= bytes.len() {
+        bail!(
+            "{} has {} bytes, too short for a verification key commitment",
+            path.display(),
+            bytes.len()
+        );
+    }
+
+    bytes[offset] ^= 0x01;
+
+    write_tampered(path, new_name, &bytes)
+}
+
+fn write_tampered(path: &Path, new_name: &str, bytes: &[u8]) -> Result<PathBuf> {
     let name = match path.extension().and_then(|extension| extension.to_str()) {
         Some(extension) => format!("{new_name}.{extension}"),
         None => new_name.to_string(),

@@ -428,28 +428,51 @@ suite always runs the `evm` target.
 
 ### E2E tests
 
-The prove/verify tests are opt-in because they run real proofs. Both backends
-share the same suite through the `proving` crate:
+The prove/verify tests are opt-in because they run real proofs. Both native
+backends share the same suite through the `proving` crate:
 
 ```sh
-mise run test:ultrahonk   # requires bb + nargo
-mise run test:provekit    # requires provekit-cli
-mise run test:e2e         # both
+mise run test:zk:ultrahonk   # requires bb + nargo
+mise run test:zk:provekit    # requires provekit-cli
+mise run test:zk:algorand    # requires bb + nargo, Node deps, and LocalNet
+mise run test:zk             # all of the above
 ```
 
-The UltraHonk and ProveKit tasks are equivalent to:
+The native tasks are equivalent to:
 
 ```sh
 cargo test -p e2e --test ultrahonk -- --include-ignored
 cargo test -p e2e --test provekit -- --include-ignored
 ```
 
+`test:zk:algorand` proves the same circuits with UltraHonk and verifies every
+proof twice: natively with `bb verify`, and on-chain with the `HonkVerifier`
+logic sig from `algorand/algorand-ultrahonk`. It requires LocalNet and the
+parent `algorand/` Node dependencies:
+
+```sh
+cd algorand && pnpm install
+mise run test:zk:algorand
+```
+
+`test:zk` runs all three suites and therefore also requires LocalNet and the
+Node dependencies.
+
+The contract backend spawns `algorand/bin/verify-proof.ts` through `tsx`. The
+CLI takes a verification key, proof, and public-input file, executes the
+verification transaction group on LocalNet, and prints a JSON result. It uses
+the LocalNet defaults (`http://localhost:4001`); there are no extra environment
+variables. Start LocalNet with `algokit localnet start` before running the
+tests. The suite does not start or stop LocalNet itself.
+
 The default `cargo test` still runs fast preflights. They skip when the
 required binary is not installed and fail only when a tool is present with the
 wrong pinned version. ProveKit currently reports availability rather than a
 version, because `provekit-cli` does not expose a machine-readable version flag.
+The contract preflight also skips when `tsx`, the checked-in TEAL artifacts, or
+LocalNet are unavailable.
 
-The suite covers every binary package in `circuit/` with both backends:
+The suite covers every binary package in `circuit/` with both native backends:
 
 1. Prove and verify the circuit.
 2. Public inputs match the witness values in ACIR ABI order.
@@ -460,6 +483,27 @@ The suite covers every binary package in `circuit/` with both backends:
    execute`; ProveKit currently reports the generic `Failed assertion`.
 5. A `deposit` smoke test runs the actual `ultrahonk` binary.
 
+The on-chain suite runs five cases per circuit:
+
+1. A valid proof is accepted, gets a confirmed round, and the native verifier
+   agrees.
+2. A proof with a flipped bit in the W1 commitment is rejected with
+   `SumcheckFailed`.
+3. A public-input file with a flipped bit in its first word is rejected with
+   `SumcheckFailed`.
+4. The proof is rejected under another circuit's verification key. Rotating
+   deposit -> spend and withdraw -> deposit changes the proof length and yields
+   `ProofLengthWrong`; spend -> withdraw keeps the same `logN` and yields
+   `PublicInputsLengthWrong`.
+5. A verification key with a flipped bit in its first commitment is rejected
+   with `SumcheckFailed`, because the contract hashes the whole key into the
+   transcript.
+
+Every contract case also runs the native verifier and requires the two verdicts
+to agree. A mismatch, a Native rejection when acceptance was expected, or a
+contract infrastructure failure fails the test rather than being mistaken for
+an expected rejection.
+
 Artifacts are written under `target/e2e/<backend>-<package>-<run>/` and removed
 on success. On failure the directory is kept and its path is printed.
 
@@ -467,8 +511,9 @@ Generated files under `artifacts/ultrahonk/`, `artifacts/provekit/`, and
 `target/e2e/` are ignored by git. The standalone ProveKit workflow and
 `artifacts/*.pkp`/`*.pkv` files are untouched.
 
-Solidity-verifier generation and on-chain verification are not covered by this
-pipeline or its tests.
+Solidity-verifier generation is not covered by this pipeline. On-chain
+verification of the UltraHonk proofs is covered by the opt-in contract tests
+above.
 
 ### Benchmarks
 

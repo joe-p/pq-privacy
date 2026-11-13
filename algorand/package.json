@@ -9,6 +9,7 @@
     "build:client": "algosdk-future .artifacts/PrivacyPool.arc56.json -o generated/PrivacyPoolClient.ts --app-client-import-path @algosdk/future --composer-import-path @algosdk/future",
     "test": "pnpm build:client && vitest run",
     "test:e2e": "pnpm build:client && vitest run test/privacy_pool.e2e.test.ts",
+    "verify:proof": "tsx bin/verify-proof.ts",
     "localnet:start": "algokit localnet start"
   },
   "keywords": [],
@@ -27,6 +28,7 @@
     "@types/node": "^26.6.6",
     "eslint": "^10.14.0",
     "prettier": "^3.9.10",
+    "tsx": "^4",
     "typescript": "^7.0.2",
     "vitest": "^5.0.5"
   },
@@ -34,6 +36,7 @@
     "@algorandfoundation/algorand-typescript": "1.4.0-beta.1",
     "@algorandfoundation/puya-ts": "1.4.0-beta.1",
     "@algosdk/future": "0.14.0",
-    "algosdk": "^3.9.0"
+    "algosdk": "^3.9.0",
+    "pathe": "^2.0.3"
   }
 }

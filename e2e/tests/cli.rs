@@ -5,7 +5,7 @@ use {
 };
 
 #[test]
-#[ignore = "requires bb and nargo; run `mise run test:ultrahonk`"]
+#[ignore = "requires bb and nargo; run `mise run test:zk:ultrahonk`"]
 fn deposit_cli_smoke() {
     e2e::serialized(|| {
         e2e::with_run_dir("cli-deposit", |out_dir| {

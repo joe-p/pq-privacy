@@ -1,0 +1,3 @@
+[submodule "algorand/algorand-ultrahonk"]
+	path = algorand/algorand-ultrahonk
+	url = git@github.com:joe-p/algorand-ultrahonk.git
