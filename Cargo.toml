@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["host"]
+members = ["host", "ultrahonk", "e2e"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +14,8 @@ clap = { version = "4", features = ["derive"] }
 provekit-common = "=1.0.3"
 provekit-prover = "=1.0.3"
 provekit-verifier = "=1.0.3"
+serde_json = "1"
+toml = "0.8"
 
 [profile.release]
 opt-level = 3

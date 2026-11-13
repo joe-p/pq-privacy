@@ -348,67 +348,101 @@ Barretenberg backend instead of ProveKit. This path does not use the ProveKit
 keys or Rust host; it compiles and executes the same `circuit/` workspace with
 Nargo and feeds the artifacts to `bb`.
 
-Install a compatible toolchain:
+Install the pinned toolchain:
 
 ```sh
-bbup -v 6.0.0
+bbup -v 6.0.0       # Barretenberg
+noirup -v 1.0.0     # nargo
 ```
 
-Then build and prove everything:
+The `ultrahonk` crate is the single implementation of the pipeline. It is used
+by the CLI and by the e2e tests.
+
+### CLI
 
 ```sh
-./scripts/ultrahonk.sh all
+cargo run -p ultrahonk -- build                 # nargo compile + execute
+cargo run -p ultrahonk -- prove spend_2x2       # build, write vk, prove
+cargo run -p ultrahonk -- verify spend_2x2      # bb verify
 ```
 
-or use the mise task:
+With no package arguments, each command runs on every `type = "bin"` package
+in `circuit/`. `build` and `prove` also accept `--input <file.toml>` to execute a
+witness other than the package's `Prover.toml`; this is only valid when exactly
+one package is selected.
+
+The mise tasks wrap the common cases:
 
 ```sh
-mise run ultrahonk
+mise run ultrahonk          # prove + verify every circuit
+mise run ultrahonk-build    # compile + execute every circuit
+mise run ultrahonk-clean    # remove artifacts/ultrahonk
 ```
 
-The script picks up every `type = "bin"` package in `circuit/` and writes to
-`artifacts/ultrahonk/<package>/`:
+Environment:
+
+```text
+BB_BIN                  bb binary (default: bb, then ~/.bb/bb)
+NARGO_BIN               nargo binary (default: nargo, then ~/.nargo/bin/nargo)
+BB_VERIFIER_TARGET      bb verifier target (default: evm)
+OUT_DIR                 output directory (default: artifacts/ultrahonk)
+ULTRAHONK_ALLOW_UNPINNED=1
+                        skip the exact bb/nargo version check
+```
+
+The CLI fails fast unless `bb` is 6.0.0 and `nargo` is 1.0.0. Override the
+versions with `ULTRAHONK_ALLOW_UNPINNED=1` only for experiments.
+
+Each package writes to `artifacts/ultrahonk/<package>/`:
 
 ```text
 vk
 vk_hash
 proof
 public_inputs
-Verifier.sol
 ```
 
-Individual steps are also available:
+By default `BB_VERIFIER_TARGET=evm`, which uses the keccak transcript. For
+faster off-chain proving, set `BB_VERIFIER_TARGET=noir-recursive`. The e2e
+suite always runs the `evm` target.
+
+### E2E tests
+
+The prove/verify tests are opt-in because they need `bb`, `nargo`, and a real
+proof run:
 
 ```sh
-./scripts/ultrahonk.sh build                 # nargo compile + execute
-./scripts/ultrahonk.sh prove spend_2x2       # build, write vk, prove
-./scripts/ultrahonk.sh verify spend_2x2
-./scripts/ultrahonk.sh solidity spend_2x2    # write Verifier.sol from vk
-./scripts/ultrahonk.sh clean                 # remove artifacts/ultrahonk
+mise run test:ultrahonk
 ```
 
-By default `BB_VERIFIER_TARGET=evm`, which uses the keccak transcript so the
-proof matches the generated Solidity verifier. The generated contract exposes:
+This is equivalent to:
 
-```solidity
-verify(bytes calldata proof, bytes32[] calldata publicInputs)
+```sh
+cargo test -p e2e -- --include-ignored
 ```
 
-`proof` is the binary file written by `bb`, and `publicInputs` is the sequence
-of 32-byte words in `public_inputs`. For the EVM target the pairing-point data
-is carried inside `proof`, so the Solidity call only needs the circuit's actual
-public inputs (8 words for `spend_2x2`, 2 for `deposit`, 12 for `withdraw`).
+The default `cargo test` still runs a fast preflight. It skips when `bb` or
+`nargo` is not installed and fails only when a binary is present with the wrong
+pinned version.
 
-For faster off-chain proving, use `BB_VERIFIER_TARGET=noir-recursive` to select
-the Poseidon2 transcript. Solidity verifier generation is skipped for non-EVM
-targets.
+The suite covers every binary package in `circuit/`:
 
-The generated Solidity is Barretenberg's standard EVM UltraHonk verifier. It is
-emitted as-is; compiling it with the experimental Algorand Solidity compiler is
-out of scope for this script.
+1. `nargo compile` + `nargo execute`, `bb write_vk`, `bb prove`, `bb verify`.
+2. The `public_inputs` file matches the witness values in ACIR ABI order.
+3. Tampered proofs, tampered public inputs, and tampered verification keys are
+   rejected.
+4. A spend with unbalanced values and a deposit with a mismatched amount are
+   rejected by `nargo execute`.
+5. A `deposit` smoke test runs the actual `ultrahonk` binary.
 
-Generated files under `artifacts/ultrahonk/` are ignored by git. The existing
-ProveKit workflow and `artifacts/*.pkp`/`*.pkv` files are untouched.
+Artifacts are written under `target/e2e/<package>-<run>/` and removed on
+success. On failure the directory is kept and its path is printed.
+
+Generated files under `artifacts/ultrahonk/` and `target/e2e/` are ignored by
+git. The ProveKit workflow and `artifacts/*.pkp`/`*.pkv` files are untouched.
+
+Solidity-verifier generation and on-chain verification are not covered by this
+pipeline or its tests.
 
 ## Witness format
 

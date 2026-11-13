@@ -2,13 +2,17 @@
 "cargo:provekit-cli" = "1.0.3"
 
 [tasks.ultrahonk]
-description = "Compile, prove, verify, and generate Solidity verifiers with UltraHonk"
-run = "./scripts/ultrahonk.sh all"
+description = "Prove and verify every circuit with UltraHonk"
+run = "cargo run -p ultrahonk -- prove && cargo run -p ultrahonk -- verify"
 
 [tasks.ultrahonk-build]
 description = "Compile the Noir circuits and generate their UltraHonk witnesses"
-run = "./scripts/ultrahonk.sh build"
+run = "cargo run -p ultrahonk -- build"
 
 [tasks.ultrahonk-clean]
 description = "Remove generated UltraHonk artifacts"
-run = "./scripts/ultrahonk.sh clean"
+run = "rm -rf artifacts/ultrahonk"
+
+[tasks."test:ultrahonk"]
+description = "Run the opt-in UltraHonk prove/verify e2e tests"
+run = "cargo test -p e2e -- --include-ignored"

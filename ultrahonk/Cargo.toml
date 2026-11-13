@@ -1,0 +1,13 @@
+[package]
+name = "ultrahonk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Build, prove, and verify the privacy-pool Noir circuits with Barretenberg's UltraHonk backend"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+toml.workspace = true
