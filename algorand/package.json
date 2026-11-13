@@ -10,7 +10,8 @@
     "test": "pnpm build:client && vitest run",
     "test:e2e": "pnpm build:client && vitest run test/privacy_pool.e2e.test.ts",
     "verify:proof": "tsx bin/verify-proof.ts",
-    "localnet:start": "algokit localnet start"
+    "localnet:start": "algokit localnet start",
+    "postinstall": "pnpm --filter algorand-ultrahonk run build:dist"
   },
   "keywords": [],
   "author": "",

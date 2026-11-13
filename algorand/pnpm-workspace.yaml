@@ -1,5 +1,6 @@
 packages:
   - 'sdk'
+  - 'algorand-ultrahonk'
 allowBuilds:
   esbuild: true
   # Optional native accelerator for msgpackr; bb.js works without it.

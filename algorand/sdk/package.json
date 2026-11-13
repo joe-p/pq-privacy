@@ -28,7 +28,8 @@
     "test": "vitest run test/unit",
     "test:localnet": "vitest run test/localnet",
     "prove": "tsx bin/prove.ts",
-    "prepack": "pnpm build"
+    "prepack": "pnpm build",
+    "prepare": "pnpm --dir ../algorand-ultrahonk run build:dist"
   },
   "dependencies": {
     "@aztec-foundation/bb.js": "6.0.0",
@@ -42,7 +43,7 @@
   "devDependencies": {
     "@algosdk/future": "^0.14.0",
     "@types/node": "^25.0.1",
-    "algorand-ultrahonk": "file:../algorand-ultrahonk",
+    "algorand-ultrahonk": "workspace:*",
     "algosdk": "^3.9.0",
     "smol-toml": "^1.3.0",
     "tsx": "^4",
