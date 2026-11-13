@@ -1,0 +1,18 @@
+[package]
+name = "proving"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Unified prove/verify library for the privacy-pool circuits using UltraHonk or ProveKit"
+
+[dependencies]
+anyhow.workspace = true
+ark-ff = { version = "=0.6.0", default-features = false }
+provekit-common.workspace = true
+provekit-prover.workspace = true
+provekit-verifier.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+ultrahonk = { path = "../ultrahonk" }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["host", "ultrahonk", "e2e"]
+members = ["host", "ultrahonk", "proving", "e2e"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,3 +21,20 @@ toml = "0.8"
 opt-level = 3
 codegen-units = 1
 lto = "fat"
+
+# ProveKit's WHIR transcript stores a debug-only interaction pattern in proof
+# structs but deliberately omits it when serializing. Building the ProveKit
+# crates with debug assertions enabled therefore makes debug-mode proofs
+# unreadable (and postcard round-trips fail). Disable debug assertions for just
+# these crates so `cargo test` can prove and verify ProveKit proofs.
+[profile.dev.package.provekit-common]
+debug-assertions = false
+
+[profile.dev.package.provekit-prover]
+debug-assertions = false
+
+[profile.dev.package.provekit-verifier]
+debug-assertions = false
+
+[profile.dev.package.provekit-whir]
+debug-assertions = false

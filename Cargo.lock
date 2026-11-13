@@ -1332,9 +1332,8 @@ name = "e2e"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "serde_json",
+ "proving",
  "toml",
- "ultrahonk",
 ]
 
 [[package]]
@@ -3539,6 +3538,20 @@ checksum = "823a6cbd97c10497d6680dd958d58c8e736f57b07e71b2871d937af200e56ae1"
 dependencies = [
  "codespan",
  "serde",
+]
+
+[[package]]
+name = "proving"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ark-ff 0.6.0",
+ "provekit-common",
+ "provekit-prover",
+ "provekit-verifier",
+ "serde_json",
+ "toml",
+ "ultrahonk",
 ]
 
 [[package]]

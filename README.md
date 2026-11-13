@@ -341,12 +341,12 @@ cargo run --release -p host -- verify \
 cargo run --release -p host -- public-inputs --proof artifacts/withdraw-proof.np
 ```
 
-## Alternative backend: UltraHonk
+## Proving backends
 
-The circuits are standard Noir/ACIR, so they can also be proved with Aztec's
-Barretenberg backend instead of ProveKit. This path does not use the ProveKit
-keys or Rust host; it compiles and executes the same `circuit/` workspace with
-Nargo and feeds the artifacts to `bb`.
+The circuits are standard Noir/ACIR, so the same `circuit/` workspace can be
+proved with ProveKit or with Aztec's Barretenberg UltraHonk backend. The
+UltraHonk path does not use the ProveKit keys or Rust `host`; it compiles and
+executes the workspace with Nargo and feeds the artifacts to `bb`.
 
 Install the pinned toolchain:
 
@@ -355,8 +355,28 @@ bbup -v 6.0.0       # Barretenberg
 noirup -v 1.0.0     # nargo
 ```
 
-The `ultrahonk` crate is the single implementation of the pipeline. It is used
-by the CLI and by the e2e tests.
+The `proving` crate is the unified library for both backends. It exposes one
+`Backend` type that can prove, verify, and inspect public inputs with either
+UltraHonk or ProveKit. The `ultrahonk` crate contains the UltraHonk-specific
+`nargo`/`bb` pipeline used by that library and by the `ultrahonk` CLI.
+
+### Unified proving library
+
+Use `BackendKind::UltraHonk` or `BackendKind::ProveKit` to select a backend, or
+set `PROVING_BACKEND=ultrahonk|provekit`. Both backends expose the same
+`Backend::prove`, `Backend::verify`, and `Backend::public_inputs` methods.
+
+```text
+PROVING_BACKEND         default backend (default: ultrahonk)
+PROVEKIT_CLI_BIN        provekit-cli binary (default: provekit-cli on PATH,
+                        then ~/.cargo/bin/provekit-cli)
+OUT_DIR                 output directory (default: artifacts/<backend>)
+```
+
+The ProveKit backend uses `provekit-cli prepare` to compile the circuit and
+write its keys, then uses the ProveKit Rust prover and verifier crates to
+generate and check proofs. This keeps key preparation on the pinned 1.0.3 CLI
+while avoiding a separate `host` process in tests.
 
 ### CLI
 
@@ -408,38 +428,44 @@ suite always runs the `evm` target.
 
 ### E2E tests
 
-The prove/verify tests are opt-in because they need `bb`, `nargo`, and a real
-proof run:
+The prove/verify tests are opt-in because they run real proofs. Both backends
+share the same suite through the `proving` crate:
 
 ```sh
-mise run test:ultrahonk
+mise run test:ultrahonk   # requires bb + nargo
+mise run test:provekit    # requires provekit-cli
+mise run test:e2e         # both
 ```
 
-This is equivalent to:
+The UltraHonk and ProveKit tasks are equivalent to:
 
 ```sh
-cargo test -p e2e -- --include-ignored
+cargo test -p e2e --test ultrahonk -- --include-ignored
+cargo test -p e2e --test provekit -- --include-ignored
 ```
 
-The default `cargo test` still runs a fast preflight. It skips when `bb` or
-`nargo` is not installed and fails only when a binary is present with the wrong
-pinned version.
+The default `cargo test` still runs fast preflights. They skip when the
+required binary is not installed and fail only when a tool is present with the
+wrong pinned version. ProveKit currently reports availability rather than a
+version, because `provekit-cli` does not expose a machine-readable version flag.
 
-The suite covers every binary package in `circuit/`:
+The suite covers every binary package in `circuit/` with both backends:
 
-1. `nargo compile` + `nargo execute`, `bb write_vk`, `bb prove`, `bb verify`.
-2. The `public_inputs` file matches the witness values in ACIR ABI order.
+1. Prove and verify the circuit.
+2. Public inputs match the witness values in ACIR ABI order.
 3. Tampered proofs, tampered public inputs, and tampered verification keys are
    rejected.
 4. A spend with unbalanced values and a deposit with a mismatched amount are
-   rejected by `nargo execute`.
+   rejected. UltraHonk reports the Noir assertion message through `nargo
+   execute`; ProveKit currently reports the generic `Failed assertion`.
 5. A `deposit` smoke test runs the actual `ultrahonk` binary.
 
-Artifacts are written under `target/e2e/<package>-<run>/` and removed on
-success. On failure the directory is kept and its path is printed.
+Artifacts are written under `target/e2e/<backend>-<package>-<run>/` and removed
+on success. On failure the directory is kept and its path is printed.
 
-Generated files under `artifacts/ultrahonk/` and `target/e2e/` are ignored by
-git. The ProveKit workflow and `artifacts/*.pkp`/`*.pkv` files are untouched.
+Generated files under `artifacts/ultrahonk/`, `artifacts/provekit/`, and
+`target/e2e/` are ignored by git. The standalone ProveKit workflow and
+`artifacts/*.pkp`/`*.pkv` files are untouched.
 
 Solidity-verifier generation and on-chain verification are not covered by this
 pipeline or its tests.

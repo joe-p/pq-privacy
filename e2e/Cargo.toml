@@ -9,6 +9,5 @@ description = "Opt-in end-to-end prove and verify tests for the privacy-pool cir
 
 [dependencies]
 anyhow.workspace = true
-serde_json.workspace = true
+proving = { path = "../proving" }
 toml.workspace = true
-ultrahonk = { path = "../ultrahonk" }

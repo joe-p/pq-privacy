@@ -1,5 +1,6 @@
 use {
     anyhow::{bail, Context, Result},
+    e2e::BackendKind,
     std::process::Command,
 };
 
@@ -8,7 +9,7 @@ use {
 fn deposit_cli_smoke() {
     e2e::serialized(|| {
         e2e::with_run_dir("cli-deposit", |out_dir| {
-            e2e::ensure_toolchain()?;
+            e2e::ensure_toolchain(BackendKind::UltraHonk)?;
 
             let root = e2e::repo_root()?;
             let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
