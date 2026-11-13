@@ -105,7 +105,9 @@ impl ProveKitBackend {
     }
 
     /// Compile the package and write its ProveKit prover and verifier keys.
-    pub fn prepare(&self, package: &Package) -> Result<Artifacts> {
+    ///
+    /// The input witness is not executed during key preparation.
+    pub fn prepare(&self, package: &Package, _input: Option<&Path>) -> Result<Artifacts> {
         let artifacts = self.artifacts(package);
         let prover_key = artifacts
             .prover_key
@@ -131,8 +133,9 @@ impl ProveKitBackend {
         Ok(artifacts)
     }
 
-    pub fn prove(&self, package: &Package, input: Option<&Path>) -> Result<Artifacts> {
-        let mut artifacts = self.prepare(package)?;
+    /// Prove with prover keys prepared by [`prepare`](Self::prepare).
+    pub fn prove_prepared(&self, package: &Package, input: Option<&Path>) -> Result<Artifacts> {
+        let mut artifacts = self.artifacts(package);
         let prover_key = artifacts
             .prover_key
             .as_deref()
@@ -149,6 +152,11 @@ impl ProveKitBackend {
 
         artifacts.witness = witness.to_path_buf();
         Ok(artifacts)
+    }
+
+    pub fn prove(&self, package: &Package, input: Option<&Path>) -> Result<Artifacts> {
+        self.prepare(package, input)?;
+        self.prove_prepared(package, input)
     }
 
     pub fn verify(&self, artifacts: &Artifacts) -> Result<()> {

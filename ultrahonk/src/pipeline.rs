@@ -88,15 +88,17 @@ impl Pipeline {
         }
     }
 
-    /// Compile the package and execute it to generate the witness.
-    pub fn build(&self, package: &Package, input: Option<&Path>) -> Result<()> {
-        let compile = vec![
+    /// Compile the package.
+    pub fn compile(&self, package: &Package) -> Result<()> {
+        self.run_nargo(&[
             "compile".to_string(),
             "--package".to_string(),
             package.name.clone(),
-        ];
-        self.run_nargo(&compile)?;
+        ])
+    }
 
+    /// Execute a compiled package to generate its witness.
+    pub fn execute(&self, package: &Package, input: Option<&Path>) -> Result<()> {
         let mut execute = vec![
             "execute".to_string(),
             "--package".to_string(),
@@ -107,9 +109,13 @@ impl Pipeline {
             execute.push("--prover-name".to_string());
             execute.push(prover_stem(&input)?);
         }
-        self.run_nargo(&execute)?;
+        self.run_nargo(&execute)
+    }
 
-        Ok(())
+    /// Compile the package and execute it to generate the witness.
+    pub fn build(&self, package: &Package, input: Option<&Path>) -> Result<()> {
+        self.compile(package)?;
+        self.execute(package, input)
     }
 
     /// Write the verification key for a compiled package.

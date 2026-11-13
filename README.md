@@ -470,6 +470,36 @@ Generated files under `artifacts/ultrahonk/`, `artifacts/provekit/`, and
 Solidity-verifier generation and on-chain verification are not covered by this
 pipeline or its tests.
 
+### Benchmarks
+
+The `proving` crate includes a benchmark for both backends:
+
+```sh
+mise run bench
+```
+
+This is equivalent to:
+
+```sh
+cargo bench -p proving --bench prove --
+```
+
+By default every binary package is benchmarked with every available backend.
+Compilation and key generation run once per backend/package before the timed
+loop; the reported min/median/mean/max cover witness generation plus proof
+generation. A proof-size column is included for context.
+
+Select a backend, package, or run count explicitly:
+
+```sh
+cargo bench -p proving --bench prove -- --backend provekit --package spend_2x2
+cargo bench -p proving --bench prove -- --backend ultrahonk --runs 10 --warmup 2
+```
+
+Backends whose toolchains are missing are skipped unless they were selected
+explicitly. Generated keys and proofs are written under
+`target/bench/proving/<backend>/<package>/`.
+
 ## Witness format
 
 `circuit/spend_2x2/Prover.toml` contains the full private witness and the public

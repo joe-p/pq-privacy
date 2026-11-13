@@ -24,3 +24,7 @@ run = "cargo test -p e2e --test provekit -- --include-ignored"
 [tasks."test:e2e"]
 description = "Run the opt-in prove/verify e2e tests for every backend"
 run = "cargo test -p e2e --test ultrahonk --test provekit -- --include-ignored"
+
+[tasks.bench]
+description = "Benchmark witness + proof generation for both backends"
+run = "cargo bench -p proving --bench prove --"

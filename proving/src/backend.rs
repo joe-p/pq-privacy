@@ -134,11 +134,32 @@ impl Backend {
         }
     }
 
-    pub fn prove(&self, package: &Package, input: Option<&Path>) -> anyhow::Result<Artifacts> {
+    /// Compile the package, execute the witness, and write its keys.
+    ///
+    /// This setup is intentionally separate from [`prove_prepared`](Self::prove_prepared)
+    /// so benchmarks can exclude compilation and key generation from proving time.
+    pub fn prepare(&self, package: &Package, input: Option<&Path>) -> anyhow::Result<Artifacts> {
         match self {
-            Self::UltraHonk(backend) => backend.prove(package, input),
-            Self::ProveKit(backend) => backend.prove(package, input),
+            Self::UltraHonk(backend) => backend.prepare(package, input),
+            Self::ProveKit(backend) => backend.prepare(package, input),
         }
+    }
+
+    /// Prove using artifacts written by [`prepare`](Self::prepare).
+    pub fn prove_prepared(
+        &self,
+        package: &Package,
+        input: Option<&Path>,
+    ) -> anyhow::Result<Artifacts> {
+        match self {
+            Self::UltraHonk(backend) => backend.prove_prepared(package, input),
+            Self::ProveKit(backend) => backend.prove_prepared(package, input),
+        }
+    }
+
+    pub fn prove(&self, package: &Package, input: Option<&Path>) -> anyhow::Result<Artifacts> {
+        self.prepare(package, input)?;
+        self.prove_prepared(package, input)
     }
 
     pub fn verify(&self, artifacts: &Artifacts) -> anyhow::Result<()> {

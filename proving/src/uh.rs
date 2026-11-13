@@ -44,13 +44,34 @@ impl UltraHonkBackend {
         }
     }
 
+    /// Compile the package and write the verification key.
+    ///
+    /// This is the expensive setup step that is not part of the timed proving
+    /// benchmark.
+    pub fn prepare(&self, package: &Package, _input: Option<&Path>) -> Result<Artifacts> {
+        self.pipeline.compile(package)?;
+        self.pipeline.write_vk(package)?;
+        Ok(self.artifacts(package))
+    }
+
+    /// Execute the witness and prove with the prepared ACIR artifact and key.
+    pub fn prove_prepared(&self, package: &Package, input: Option<&Path>) -> Result<Artifacts> {
+        self.pipeline.execute(package, input)?;
+        self.pipeline.prove_only(package)?;
+        Ok(self.artifacts_for_input(package, input))
+    }
+
     pub fn prove(&self, package: &Package, input: Option<&Path>) -> Result<Artifacts> {
-        self.pipeline.prove(package, input)?;
+        self.prepare(package, input)?;
+        self.prove_prepared(package, input)
+    }
+
+    fn artifacts_for_input(&self, package: &Package, input: Option<&Path>) -> Artifacts {
         let mut artifacts = self.artifacts(package);
         if let Some(input) = input {
             artifacts.witness = input.to_path_buf();
         }
-        Ok(artifacts)
+        artifacts
     }
 
     pub fn verify(&self, artifacts: &Artifacts) -> Result<()> {
