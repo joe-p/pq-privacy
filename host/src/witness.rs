@@ -1,7 +1,7 @@
 use {
     crate::crypto::{
         account_field, format_field, format_field_array, merkle_levels, merkle_path, merkle_root,
-        note_leaf, nullifier, owner_address, root_from_path, DEPTH, SAMPLE_ACCOUNT_A,
+        note_leaf, nullifier, owner_hash, root_from_path, DEPTH, SAMPLE_ACCOUNT_A,
         SAMPLE_ACCOUNT_B,
     },
     provekit_common::FieldElement as Fr,
@@ -26,13 +26,13 @@ pub fn sample_witness_toml() -> String {
 
     let in_leaves = [
         note_leaf(
-            owner_address(in_spend_secret[0]),
+            owner_hash(in_spend_secret[0]),
             Fr::from(in_amount[0]),
             in_blinding[0],
             spend_account,
         ),
         note_leaf(
-            owner_address(in_spend_secret[1]),
+            owner_hash(in_spend_secret[1]),
             Fr::from(in_amount[1]),
             in_blinding[1],
             spend_account,
@@ -41,13 +41,13 @@ pub fn sample_witness_toml() -> String {
 
     let unrelated_leaves = [
         note_leaf(
-            owner_address(Fr::from(901)),
+            owner_hash(Fr::from(901)),
             Fr::from(7),
             Fr::from(9001),
             other_account,
         ),
         note_leaf(
-            owner_address(Fr::from(902)),
+            owner_hash(Fr::from(902)),
             Fr::from(9),
             Fr::from(9002),
             other_account,
@@ -71,9 +71,9 @@ pub fn sample_witness_toml() -> String {
         nullifier(in_spend_secret[1], in_leaves[1]),
     ];
 
-    // The receiver addresses are hash-derived commitments. The corresponding
+    // The receiver hashes are commitments. The corresponding
     // secrets (333 and 444) are known only by the receivers.
-    let out_receiver_address = [owner_address(Fr::from(333)), owner_address(Fr::from(444))];
+    let out_receiver_hash = [owner_hash(Fr::from(333)), owner_hash(Fr::from(444))];
     let out_amount = [45_u64, 50_u64];
     let out_blinding = [Fr::from(2001), Fr::from(2002)];
     // Output notes commit to an account, but it stays private: the first output
@@ -81,13 +81,13 @@ pub fn sample_witness_toml() -> String {
     let out_spend_account = [spend_account, other_account];
     let output_leaves = [
         note_leaf(
-            out_receiver_address[0],
+            out_receiver_hash[0],
             Fr::from(out_amount[0]),
             out_blinding[0],
             out_spend_account[0],
         ),
         note_leaf(
-            out_receiver_address[1],
+            out_receiver_hash[1],
             Fr::from(out_amount[1]),
             out_blinding[1],
             out_spend_account[1],
@@ -136,8 +136,8 @@ pub fn sample_witness_toml() -> String {
     .unwrap();
     writeln!(
         toml,
-        "out_receiver_address = {}",
-        format_field_array(&out_receiver_address)
+        "out_receiver_hash = {}",
+        format_field_array(&out_receiver_hash)
     )
     .unwrap();
     writeln!(toml, "out_amount = {}", format_u64_array(&out_amount)).unwrap();
@@ -167,27 +167,17 @@ pub fn sample_witness_toml() -> String {
 
 /// Build a deterministic sample witness for a one-note deposit.
 pub fn sample_deposit_witness_toml() -> String {
-    let receiver_address = owner_address(Fr::from(333));
+    let receiver_hash = owner_hash(Fr::from(333));
     let amount = 25_u64;
     let blinding = Fr::from(3001);
     // The deposit commits to a spend account too, but it is private: the
     // deposit proof reveals nothing about who may later spend the note.
     let out_spend_account = account_field(&SAMPLE_ACCOUNT_A);
-    let output_leaf = note_leaf(
-        receiver_address,
-        Fr::from(amount),
-        blinding,
-        out_spend_account,
-    );
+    let output_leaf = note_leaf(receiver_hash, Fr::from(amount), blinding, out_spend_account);
 
     let mut toml = String::new();
 
-    writeln!(
-        toml,
-        "out_receiver_address = {}",
-        format_field(receiver_address)
-    )
-    .unwrap();
+    writeln!(toml, "out_receiver_hash = {}", format_field(receiver_hash)).unwrap();
     writeln!(toml, "out_amount = {amount}").unwrap();
     writeln!(toml, "out_blinding = {}", format_field(blinding)).unwrap();
     writeln!(
@@ -218,13 +208,13 @@ pub fn sample_withdraw_witness_toml() -> String {
 
     let in_leaves = [
         note_leaf(
-            owner_address(in_spend_secret[0]),
+            owner_hash(in_spend_secret[0]),
             Fr::from(in_amount[0]),
             in_blinding[0],
             spend_account,
         ),
         note_leaf(
-            owner_address(in_spend_secret[1]),
+            owner_hash(in_spend_secret[1]),
             Fr::from(in_amount[1]),
             in_blinding[1],
             spend_account,
@@ -233,13 +223,13 @@ pub fn sample_withdraw_witness_toml() -> String {
 
     let unrelated_leaves = [
         note_leaf(
-            owner_address(Fr::from(901)),
+            owner_hash(Fr::from(901)),
             Fr::from(7),
             Fr::from(9001),
             other_account,
         ),
         note_leaf(
-            owner_address(Fr::from(902)),
+            owner_hash(Fr::from(902)),
             Fr::from(9),
             Fr::from(9002),
             other_account,
@@ -265,12 +255,12 @@ pub fn sample_withdraw_witness_toml() -> String {
     let withdraw_amount = 70_u64;
     let fee = 5_u64;
     let change_amount = in_amount[0] + in_amount[1] - withdraw_amount - fee;
-    let out_receiver_address = owner_address(Fr::from(555));
+    let out_receiver_hash = owner_hash(Fr::from(555));
     let out_blinding = Fr::from(4001);
     // The change note returns to the same account that is spending the inputs.
     let out_spend_account = spend_account;
     let output_leaf = note_leaf(
-        out_receiver_address,
+        out_receiver_hash,
         Fr::from(change_amount),
         out_blinding,
         out_spend_account,
@@ -324,8 +314,8 @@ pub fn sample_withdraw_witness_toml() -> String {
     .unwrap();
     writeln!(
         toml,
-        "out_receiver_address = {}",
-        format_field(out_receiver_address)
+        "out_receiver_hash = {}",
+        format_field(out_receiver_hash)
     )
     .unwrap();
     writeln!(toml, "out_amount = {change_amount}").unwrap();
@@ -383,7 +373,7 @@ mod tests {
             "in_blinding",
             "in_path",
             "in_index",
-            "out_receiver_address",
+            "out_receiver_hash",
             "out_amount",
             "out_blinding",
             "out_spend_account",
@@ -401,7 +391,7 @@ mod tests {
     fn deposit_witness_contains_all_inputs() {
         let witness = sample_deposit_witness_toml();
         for key in [
-            "out_receiver_address",
+            "out_receiver_hash",
             "out_amount",
             "out_blinding",
             "out_spend_account",
@@ -421,7 +411,7 @@ mod tests {
             "in_blinding",
             "in_path",
             "in_index",
-            "out_receiver_address",
+            "out_receiver_hash",
             "out_amount",
             "out_blinding",
             "out_spend_account",

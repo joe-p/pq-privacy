@@ -69,15 +69,16 @@ shape.
 Each UTXO is a note commitment:
 
 ```text
-owner_address  = Poseidon2::t3([DOMAIN_OWNER, spend_secret, 0])[0]
+owner_hash  = Poseidon2::t3([DOMAIN_OWNER, spend_secret, 0])[0]
 note_leaf = Poseidon2::t8([
-  DOMAIN_NOTE, owner_address, amount, blinding, spend_account, 0, 0, 0,
+  DOMAIN_NOTE, owner_hash, amount, blinding, spend_account, 0, 0, 0,
 ])[0]
 ```
 
-For an input note, `owner_address` belongs to the sender. For an output note, it is
-the receiver's address. Spending an input proves knowledge of
-`spend_secret`, which remains a private signal.
+For an input note, `owner_hash` commits to the sender's `spend_secret`. For an
+output note, it is the receiver's `owner_hash`, so the receiver learns the
+opening out of band. Spending an input proves knowledge of `spend_secret`, which
+remains a private signal.
 
 `spend_account` is the 32-byte Algorand account authorized to spend the note,
 interpreted as a big-endian integer and reduced modulo the BN254 modulus. It is
@@ -152,7 +153,7 @@ note_leaf == Poseidon2::t8([
 ])[0]
 ```
 
-The receiver address, blinding factor, and spend account stay private, while
+The receiver hash, blinding factor, and spend account stay private, while
 `output_leaf` and `deposit_amount` are public. This proves that the commitment
 appended to the tree really represents the deposited amount. The spend account is
 only revealed later, when the deposited note is spent.
@@ -421,7 +422,7 @@ in_blinding[2]            input note blindings
 in_path[2][20]            Merkle authentication paths
 in_index[2]               leaf indices
 
-out_receiver_address[2]   receiver addresses
+out_receiver_hash[2]      output note owner hashes
 out_amount[2]             output amounts (u64)
 out_blinding[2]           output note blindings
 out_spend_account[2]      output note spend accounts (BN254 fields)
@@ -447,11 +448,11 @@ way.
 roots may differ when the inputs come from different tree epochs.
 
 `circuit/deposit/Prover.toml` contains the private
-`out_receiver_address`, `out_amount`, `out_blinding`, and `out_spend_account`,
+`out_receiver_hash`, `out_amount`, `out_blinding`, and `out_spend_account`,
 plus the public `output_leaf` and `deposit_amount`.
 
 `circuit/withdraw/Prover.toml` uses the same input-note and `spend_account`
-fields as the spend, plus a private change note (`out_receiver_address`,
+fields as the spend, plus a private change note (`out_receiver_hash`,
 `out_amount`, `out_blinding`, `out_spend_account`) and the public `output_leaf`,
 `withdraw_recipient`, `withdraw_amount`, and `fee`.
 

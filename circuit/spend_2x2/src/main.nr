@@ -17,7 +17,7 @@ fn main(
     in_path: [[Field; DEPTH]; 2],
     in_index: [Field; 2],
     // Private: output notes being created.
-    out_receiver_address: [Field; 2],
+    out_receiver_hash: [Field; 2],
     out_amount: [u64; 2],
     out_blinding: [Field; 2],
     out_spend_account: [Field; 2],
@@ -34,7 +34,7 @@ fn main(
         in_blinding,
         in_path,
         in_index,
-        out_receiver_address,
+        out_receiver_hash,
         out_amount,
         out_blinding,
         out_spend_account,

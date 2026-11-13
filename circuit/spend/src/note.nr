@@ -6,10 +6,11 @@ global DOMAIN_OWNER: Field = 1;
 global DOMAIN_NOTE: Field = 2;
 global DOMAIN_NULLIFIER: Field = 3;
 
-// The address / note owner is derived from the owner's secret. The sender
-// never reveals this secret, and the owner's address only appears inside the
-// note commitment.
-pub fn owner_address(spend_secret: Field) -> Field {
+// The note owner is derived from the owner's secret. The sender never reveals
+// this secret, and the owner only appears inside the note commitment as this
+// hash. It is deliberately not an Algorand account: `spend_account` is the
+// account, `owner_hash` is a commitment to a private spending secret.
+pub fn owner_hash(spend_secret: Field) -> Field {
     poseidon2::bn254::permutation::t3([DOMAIN_OWNER, spend_secret, 0])[0]
 }
 
@@ -19,7 +20,7 @@ pub fn owner_address(spend_secret: Field) -> Field {
 //   note = H(DOMAIN_NOTE, owner, amount, blinding, spend_account)
 //
 // For an input note `owner` is the sender. For an output note `owner` is the
-// receiver's address. `spend_account` is the 32-byte Algorand account reduced
+// receiver's owner hash. `spend_account` is the 32-byte Algorand account reduced
 // modulo the BN254 modulus; it stays private when the note is created and is
 // revealed as a public input when the note is spent. A zero spend account opts
 // the note out of on-chain account binding.

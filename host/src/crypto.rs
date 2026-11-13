@@ -12,7 +12,7 @@ pub const DOMAIN_OWNER: u64 = 1;
 pub const DOMAIN_NOTE: u64 = 2;
 pub const DOMAIN_NULLIFIER: u64 = 3;
 
-pub fn owner_address(spend_secret: Fr) -> Fr {
+pub fn owner_hash(spend_secret: Fr) -> Fr {
     t3::permutation(&[Fr::from(DOMAIN_OWNER), spend_secret, Fr::from(0)])[0]
 }
 

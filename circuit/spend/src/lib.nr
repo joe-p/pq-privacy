@@ -26,9 +26,9 @@ fn check_inputs<let IN: u32>(
     let mut in_total: Field = 0;
 
     for i in 0..IN {
-        let owner_address = crate::note::owner_address(in_spend_secret[i]);
+        let owner_hash = crate::note::owner_hash(in_spend_secret[i]);
         let leaf = crate::note::note_leaf(
-            owner_address,
+            owner_hash,
             in_amount[i] as Field,
             in_blinding[i],
             spend_account,
@@ -57,7 +57,7 @@ fn check_inputs<let IN: u32>(
 // Validate the private output notes against their public commitments, returning
 // the total output value.
 fn check_outputs<let OUT: u32>(
-    out_receiver_address: [Field; OUT],
+    out_receiver_hash: [Field; OUT],
     out_amount: [u64; OUT],
     out_blinding: [Field; OUT],
     out_spend_account: [Field; OUT],
@@ -67,7 +67,7 @@ fn check_outputs<let OUT: u32>(
 
     for i in 0..OUT {
         let leaf = crate::note::note_leaf(
-            out_receiver_address[i],
+            out_receiver_hash[i],
             out_amount[i] as Field,
             out_blinding[i],
             out_spend_account[i],
@@ -108,7 +108,7 @@ pub fn spend<let IN: u32, let OUT: u32>(
     in_path: [[Field; MERKLE_DEPTH]; IN],
     in_index: [Field; IN],
     // Private: output notes being created.
-    out_receiver_address: [Field; OUT],
+    out_receiver_hash: [Field; OUT],
     out_amount: [u64; OUT],
     out_blinding: [Field; OUT],
     out_spend_account: [Field; OUT],
@@ -130,7 +130,7 @@ pub fn spend<let IN: u32, let OUT: u32>(
         spend_account,
     );
     let out_total = check_outputs(
-        out_receiver_address,
+        out_receiver_hash,
         out_amount,
         out_blinding,
         out_spend_account,
@@ -150,7 +150,7 @@ pub fn spend<let IN: u32, let OUT: u32>(
 // so the contract can append the commitments without learning who owns them.
 pub fn deposit<let OUT: u32>(
     // Private: output notes being created by the deposit.
-    out_receiver_address: [Field; OUT],
+    out_receiver_hash: [Field; OUT],
     out_amount: [u64; OUT],
     out_blinding: [Field; OUT],
     out_spend_account: [Field; OUT],
@@ -159,7 +159,7 @@ pub fn deposit<let OUT: u32>(
     deposit_amount: u64,
 ) {
     let out_total = check_outputs(
-        out_receiver_address,
+        out_receiver_hash,
         out_amount,
         out_blinding,
         out_spend_account,
@@ -190,7 +190,7 @@ pub fn withdraw<let IN: u32, let OUT: u32>(
     in_path: [[Field; MERKLE_DEPTH]; IN],
     in_index: [Field; IN],
     // Private: change notes being created.
-    out_receiver_address: [Field; OUT],
+    out_receiver_hash: [Field; OUT],
     out_amount: [u64; OUT],
     out_blinding: [Field; OUT],
     out_spend_account: [Field; OUT],
@@ -216,7 +216,7 @@ pub fn withdraw<let IN: u32, let OUT: u32>(
         spend_account,
     );
     let out_total = check_outputs(
-        out_receiver_address,
+        out_receiver_hash,
         out_amount,
         out_blinding,
         out_spend_account,
