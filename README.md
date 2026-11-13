@@ -441,7 +441,7 @@ mise run test:zk             # all of the above
 The native tasks are equivalent to:
 
 ```sh
-cargo test -p e2e --test ultrahonk -- --include-ignored
+cargo test -p e2e --test ultrahonk --test cli -- --include-ignored
 cargo test -p e2e --test provekit -- --include-ignored
 ```
 
@@ -505,7 +505,14 @@ contract infrastructure failure fails the test rather than being mistaken for
 an expected rejection.
 
 Artifacts are written under `target/e2e/<backend>-<package>-<run>/` and removed
-on success. On failure the directory is kept and its path is printed.
+on success. On failure the directory is kept and its path is printed. Compiler
+artifacts and execution witnesses live in each backend output directory's
+`target/` subdirectory, not the shared `circuit/target/`, so separate suites can
+run concurrently without overwriting each other's ACIR or witnesses.
+
+Native negative tests require an explicit verifier rejection. Process crashes,
+unknown exit diagnostics, I/O errors, and artifact decoding errors fail the test
+as infrastructure failures rather than counting as proof rejection.
 
 Generated files under `artifacts/ultrahonk/`, `artifacts/provekit/`, and
 `target/e2e/` are ignored by git. The standalone ProveKit workflow and

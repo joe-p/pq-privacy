@@ -8,7 +8,7 @@ use std::path::PathBuf;
 pub struct Artifacts {
     /// Name of the Noir package these artifacts belong to.
     pub package: String,
-    /// Compiled ACIR artifact under `circuit/target/`.
+    /// Compiled ACIR artifact under the backend output directory's `target/`.
     pub acir: PathBuf,
     /// Witness TOML that was used to generate the proof.
     pub witness: PathBuf,

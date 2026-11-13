@@ -3,13 +3,14 @@ use {
     std::{
         env, fs,
         path::{Path, PathBuf},
-        process::Command,
+        process::{Command, Output},
     },
 };
 
 use crate::{
     packages::{self, Package},
     toolchain::Toolchain,
+    VerificationRejected,
 };
 
 /// Files produced by a successful `prove` run.
@@ -77,7 +78,7 @@ impl Pipeline {
 
     /// Paths of all files associated with `package`.
     pub fn artifacts(&self, package: &Package) -> Artifacts {
-        let target = self.circuit_dir.join("target");
+        let target = self.target_dir();
         let out = self.out_dir.join(&package.name);
         Artifacts {
             acir: target.join(format!("{}.json", package.name)),
@@ -86,6 +87,11 @@ impl Pipeline {
             proof: out.join("proof"),
             public_inputs: out.join("public_inputs"),
         }
+    }
+
+    /// Keep compiler caches and execution witnesses alongside this run's proofs.
+    pub fn target_dir(&self) -> PathBuf {
+        self.out_dir.join("target")
     }
 
     /// Compile the package.
@@ -187,7 +193,8 @@ impl Pipeline {
             }
         }
 
-        self.run_bb(&[
+        let mut command = Command::new(&self.toolchain.bb);
+        command.current_dir(&self.circuit_dir).args([
             "verify".to_string(),
             "--verifier_target".to_string(),
             self.toolchain.verifier_target.clone(),
@@ -197,12 +204,21 @@ impl Pipeline {
             path_arg(proof)?,
             "-i".to_string(),
             path_arg(public_inputs)?,
-        ])
+        ]);
+        let display = format!("{command:?}");
+        let output = command
+            .output()
+            .with_context(|| format!("running {display}"))?;
+        check_verification_output(&output, &display)
     }
 
     fn run_nargo(&self, args: &[String]) -> Result<()> {
         let mut command = Command::new(&self.toolchain.nargo);
-        command.current_dir(&self.circuit_dir).args(args);
+        command
+            .current_dir(&self.circuit_dir)
+            .arg("--target-dir")
+            .arg(self.target_dir())
+            .args(args);
         run_output(command, "nargo")
     }
 
@@ -228,6 +244,37 @@ fn run_output(mut command: Command, label: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// bb 6.0.0 uses exit code 1 for both rejection and operational errors. Only
+/// known verification diagnostics count as rejection; unknown failures and
+/// signals must fail the test as infrastructure errors.
+fn check_verification_output(output: &Output, command: &str) -> Result<()> {
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let diagnostics = format!(
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let rejected = output.status.code() == Some(1)
+        && diagnostics.lines().any(|line| {
+            line == "Proof verification failed"
+                || line.starts_with("Proof verification failed (mem: ")
+                || line.starts_with("Proof verification failed: invalid proof size. ")
+                || line == "Deserialized point is not on the curve"
+                || line.trim() == "Reason  : OinkVerifier: num_public_inputs mismatch with VK"
+        });
+    if rejected {
+        return Err(VerificationRejected::new(diagnostics).into());
+    }
+
+    bail!(
+        "bb verification command failed: {command}\nstatus: {}\n{diagnostics}",
+        output.status
+    )
 }
 
 fn validate_input(input: &Path) -> Result<PathBuf> {

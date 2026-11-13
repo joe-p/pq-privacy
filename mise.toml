@@ -15,7 +15,7 @@ run = "rm -rf artifacts/ultrahonk"
 
 [tasks."test:zk:ultrahonk"]
 description = "Run the opt-in UltraHonk prove/verify e2e tests"
-run = "cargo test -p e2e --test ultrahonk -- --include-ignored"
+run = "cargo test -p e2e --test ultrahonk --test cli -- --include-ignored"
 
 [tasks."test:zk:provekit"]
 description = "Run the opt-in ProveKit prove/verify e2e tests"

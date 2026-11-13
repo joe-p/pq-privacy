@@ -174,7 +174,10 @@ pub fn tampered_proof(kind: BackendKind, package_name: &str) -> Result<()> {
         &[&NativeVerifier::new(kind)],
         None,
         "tampered proof",
-        |_backend, artifacts, _out_dir| {
+        |backend, artifacts, _out_dir| {
+            if let Backend::ProveKit(backend) = backend {
+                return backend.tamper_proof(artifacts);
+            }
             let tampered = tamper_file(&artifacts.proof, "proof.tampered")?;
             Ok(Artifacts {
                 proof: tampered,
@@ -206,7 +209,10 @@ pub fn tampered_vk(kind: BackendKind, package_name: &str) -> Result<()> {
         &[&NativeVerifier::new(kind)],
         None,
         "tampered verification key",
-        |_backend, artifacts, _out_dir| {
+        |backend, artifacts, _out_dir| {
+            if let Backend::ProveKit(backend) = backend {
+                return backend.tamper_vk(artifacts);
+            }
             let tampered = tamper_file(&artifacts.vk, "verifier.tampered")?;
             Ok(Artifacts {
                 vk: tampered,

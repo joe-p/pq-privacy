@@ -1,10 +1,12 @@
 pub mod packages;
 pub mod pipeline;
 pub mod toolchain;
+mod verification;
 
 pub use packages::{discover_packages, select_packages, Package};
 pub use pipeline::{Artifacts, Pipeline};
 pub use toolchain::{Toolchain, ToolchainStatus, EXPECTED_BB_VERSION, EXPECTED_NARGO_VERSION};
+pub use verification::VerificationRejected;
 
 use {
     anyhow::{Context, Result},

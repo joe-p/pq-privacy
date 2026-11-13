@@ -14,7 +14,7 @@ use {
         path::{Path, PathBuf},
         process::Command,
     },
-    ultrahonk::Package,
+    ultrahonk::{Package, VerificationRejected},
 };
 
 /// ProveKit backend backed by the `provekit-cli` toolchain plus the ProveKit
@@ -93,7 +93,7 @@ impl ProveKitBackend {
         Artifacts {
             package: package.name.clone(),
             acir: self
-                .circuit_dir
+                .out_dir
                 .join("target")
                 .join(format!("{}.json", package.name)),
             witness: package.prover_toml(),
@@ -124,6 +124,8 @@ impl ProveKitBackend {
             ".".to_string(),
             "--package".to_string(),
             package.name.clone(),
+            "--target-dir".to_string(),
+            path_arg(&self.out_dir.join("target"))?,
             "-p".to_string(),
             path_arg(prover_key)?,
             "-v".to_string(),
@@ -170,7 +172,43 @@ impl ProveKitBackend {
             .with_context(|| format!("reading verifier key {}", artifacts.vk.display()))?;
         let proof: NoirProof = read(&artifacts.proof)
             .with_context(|| format!("reading proof {}", artifacts.proof.display()))?;
-        verifier.verify(&proof).context("proof verification failed")
+        verifier
+            .verify(&proof)
+            .map_err(|error| VerificationRejected::new(format!("{error:#}")).into())
+    }
+
+    /// Mutate the decoded transcript so rejection exercises verification, not
+    /// compression or postcard decoding.
+    pub fn tamper_proof(&self, artifacts: &Artifacts) -> Result<Artifacts> {
+        let mut proof: NoirProof = read(&artifacts.proof)?;
+        let transcript = &mut proof.whir_r1cs_proof.narg_string;
+        let index = transcript.len() / 2;
+        let byte = transcript
+            .get_mut(index)
+            .context("proof has an empty transcript")?;
+        *byte ^= 1;
+        let path = artifacts.proof.with_file_name("proof.tampered.np");
+        write(&proof, &path)?;
+        Ok(Artifacts {
+            proof: path,
+            ..artifacts.clone()
+        })
+    }
+
+    /// Change the key's transcript binding while keeping it deserializable.
+    pub fn tamper_vk(&self, artifacts: &Artifacts) -> Result<Artifacts> {
+        let mut verifier: Verifier = read(&artifacts.vk)?;
+        let scheme = verifier
+            .whir_for_witness
+            .as_mut()
+            .context("key has no WHIR scheme")?;
+        scheme.r1cs_hash[0] ^= 1;
+        let path = artifacts.vk.with_file_name("verifier.tampered.pkv");
+        write(&verifier, &path)?;
+        Ok(Artifacts {
+            vk: path,
+            ..artifacts.clone()
+        })
     }
 
     pub fn public_inputs(&self, artifacts: &Artifacts) -> Result<Vec<[u8; 32]>> {

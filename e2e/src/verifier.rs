@@ -87,12 +87,17 @@ impl Verifier for NativeVerifier {
         let backend = Backend::from_kind(self.kind).map_err(infrastructure)?;
         backend.ensure_toolchain().map_err(infrastructure)?;
 
-        match backend.verify(artifacts) {
-            Ok(()) => Ok(Receipt::default()),
-            Err(error) => Err(VerifyError::Rejected {
-                reason: format!("{error:#}"),
-            }),
-        }
+        native_result(backend.verify(artifacts))
+    }
+}
+
+fn native_result(result: anyhow::Result<()>) -> Result<Receipt, VerifyError> {
+    match result {
+        Ok(()) => Ok(Receipt::default()),
+        Err(error) if error.is::<proving::VerificationRejected>() => Err(VerifyError::Rejected {
+            reason: format!("{error:#}"),
+        }),
+        Err(error) => Err(infrastructure(format!("{error:#}"))),
     }
 }
 
@@ -343,5 +348,32 @@ fn command_succeeds(program: &str, args: &[&str]) -> bool {
 fn infrastructure(error: impl fmt::Display) -> VerifyError {
     VerifyError::Infrastructure {
         message: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_errors_require_explicit_rejection() {
+        assert!(native_result(Ok(())).is_ok());
+        let rejection = anyhow::Error::new(proving::VerificationRejected::new("invalid proof"))
+            .context("backend verification");
+        assert!(matches!(
+            native_result(Err(rejection)),
+            Err(VerifyError::Rejected { .. })
+        ));
+
+        for message in [
+            "process exited with 127",
+            "permission denied",
+            "invalid postcard data",
+        ] {
+            assert!(matches!(
+                native_result(Err(anyhow::anyhow!(message))),
+                Err(VerifyError::Infrastructure { .. })
+            ));
+        }
     }
 }
