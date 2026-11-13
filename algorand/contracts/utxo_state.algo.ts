@@ -10,9 +10,14 @@ import {
   TransactionType,
   Txn,
   uint64,
+  BigUint,
 } from "@algorandfoundation/algorand-typescript";
 import { PoseidonBn254RotatingTree } from "./rotating_tree.algo";
 import { Uint256 } from "@algorandfoundation/algorand-typescript/arc4";
+
+const BN254_MOD = BigUint(
+  "0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001",
+);
 
 @contract({ avmVersion: 13 })
 export class UtxoState extends PoseidonBn254RotatingTree {
@@ -20,7 +25,7 @@ export class UtxoState extends PoseidonBn254RotatingTree {
 
   // Accounts authorized to submit state-changing calls. It is supplied at bootstrap
   // time and can be rotated by the current sender without changing ownership.
-  senders = BoxMap<Account, bytes<0>>({ keyPrefix: "s" });
+  teeSenders = BoxMap<Account, bytes<0>>({ keyPrefix: "s" });
 
   private maybeCoverFee(coverageAmount: uint64) {
     // Don't do anything if...
@@ -78,17 +83,48 @@ export class UtxoState extends PoseidonBn254RotatingTree {
     assert(!this.zeroHashes.exists, "Merkle tree already initialized");
 
     for (const sender of senders) {
-      this.senders(sender).create();
+      this.teeSenders(sender).create();
     }
 
     this.bootstrapTree();
   }
 
-  /** Assert that the transaction was submitted by an authorized sender. */
-  assertSender() {
+  private assertTeeSender() {
     assert(
-      this.senders(Txn.sender).exists,
-      "txn must be sent from authorized sender",
+      this.teeSenders(Txn.sender).exists,
+      "tee txn must be sent from authorized sender",
+    );
+  }
+
+  /**
+   * Assert the spend account revealed by the spend proof matches the sender of
+   * the grouped authorization transaction.
+   *
+   * `utxoSpendAccount` is the value the circuit reveals when the input notes are
+   * spent. It is committed into every input note at creation time, so it cannot
+   * be substituted here: the off-chain verifier only accepts a proof whose
+   * public inputs match. The contract's job is to bind that revealed value to an
+   * Algorand account that actually signed for the spend.
+   *
+   * The zero address is a deliberate opt-out: a note created with a zero spend
+   * account has no on-chain account binding, so the transaction sender check is
+   * skipped. Such notes can only be protected by the zero-knowledge proof.
+   */
+  private assertSpendAccount(
+    txnFromSpendAccount: gtxn.Transaction,
+    utxoSpendAccount: Uint256,
+  ) {
+    this.assertTeeSender();
+
+    const spendAccount = utxoSpendAccount.asBigUint();
+
+    if (spendAccount === BigUint(0)) {
+      return;
+    }
+
+    assert(
+      BigUint(txnFromSpendAccount.sender.bytes) % BN254_MOD === spendAccount,
+      "spend account does not match txn sender",
     );
   }
 
@@ -97,9 +133,9 @@ export class UtxoState extends PoseidonBn254RotatingTree {
    * which lets a TEE-generated account be replaced without recreating the app.
    */
   rotateSender(newSender: Account) {
-    this.assertSender();
-    this.senders(Txn.sender).delete();
-    this.senders(newSender).create();
+    this.assertTeeSender();
+    this.teeSenders(Txn.sender).delete();
+    this.teeSenders(newSender).create();
   }
 
   /**
@@ -110,7 +146,7 @@ export class UtxoState extends PoseidonBn254RotatingTree {
    * exposing it lets operators and tests seal a partial epoch.
    */
   sealEpoch() {
-    this.assertSender();
+    this.assertTeeSender();
     this.sealAndRotate();
   }
 
@@ -150,6 +186,9 @@ export class UtxoState extends PoseidonBn254RotatingTree {
    * Each input supplies the Merkle root it was proven against and the epoch
    * that root belongs to. Inputs may come from different epochs, which lets a
    * transaction combine notes created before and after a tree rotation.
+   *
+   * The inputs must all have been committed to the same spend account, which the
+   * proof reveals as `utxoSpendAccount`.
    */
   spend(
     utxoRoots: Uint256[],
@@ -157,8 +196,10 @@ export class UtxoState extends PoseidonBn254RotatingTree {
     utxoFees: uint64,
     nullifiers: Uint256[],
     outs: Uint256[],
+    utxoSpendAccount: Uint256,
+    utxoSpendAccountTxn: gtxn.Transaction,
   ) {
-    this.assertSender();
+    this.assertSpendAccount(utxoSpendAccountTxn, utxoSpendAccount);
     this.assertValidRoots(utxoRoots, utxoEpochs, nullifiers.length);
 
     const preMBR = Global.currentApplicationAddress.minBalance;
@@ -194,7 +235,7 @@ export class UtxoState extends PoseidonBn254RotatingTree {
    * so the contract does not trust a separate caller-supplied amount.
    */
   deposit(payment: gtxn.PaymentTxn, outputLeaf: Uint256) {
-    this.assertSender();
+    this.assertTeeSender();
     assert(payment.amount > 0, "Deposit amount must be positive");
     assert(
       payment.receiver === Global.currentApplicationAddress,
@@ -219,10 +260,12 @@ export class UtxoState extends PoseidonBn254RotatingTree {
     utxoFees: uint64,
     nullifiers: Uint256[],
     outs: Uint256[],
+    utxoSpendAccount: Uint256,
+    utxoSpendAccountTxn: gtxn.Transaction,
     recipient: Account,
     withdrawAmount: uint64,
   ) {
-    this.assertSender();
+    this.assertSpendAccount(utxoSpendAccountTxn, utxoSpendAccount);
     assert(withdrawAmount > 0, "Withdrawal amount must be positive");
     this.assertValidRoots(utxoRoots, utxoEpochs, nullifiers.length);
 

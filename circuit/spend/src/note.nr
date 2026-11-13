@@ -13,14 +13,21 @@ pub fn owner_address(spend_secret: Field) -> Field {
     poseidon2::bn254::permutation::t3([DOMAIN_OWNER, spend_secret, 0])[0]
 }
 
-// A note is bound to its owner, amount, and a blinding factor.
+// A note is bound to its owner, amount, blinding factor, and the Algorand
+// account that is authorized to spend it.
 //
-//   note = H(DOMAIN_NOTE, owner, amount, blinding)
+//   note = H(DOMAIN_NOTE, owner, amount, blinding, spend_account)
 //
 // For an input note `owner` is the sender. For an output note `owner` is the
-// receiver's address.
-pub fn note_leaf(owner: Field, amount: Field, blinding: Field) -> Field {
-    poseidon2::bn254::permutation::t4([DOMAIN_NOTE, owner, amount, blinding])[0]
+// receiver's address. `spend_account` is the 32-byte Algorand account reduced
+// modulo the BN254 modulus; it stays private when the note is created and is
+// revealed as a public input when the note is spent. A zero spend account opts
+// the note out of on-chain account binding.
+//
+// The permutation is width 8 (`t8`) because the Noir poseidon2 package does not
+// expose a width-5 permutation. The remaining slots are zero padding.
+pub fn note_leaf(owner: Field, amount: Field, blinding: Field, spend_account: Field) -> Field {
+    poseidon2::bn254::permutation::t8([DOMAIN_NOTE, owner, amount, blinding, spend_account, 0, 0, 0])[0]
 }
 
 // A nullifier is deterministic for a note and can only be produced by someone

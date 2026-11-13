@@ -12,5 +12,5 @@ provekit-common.workspace = true
 provekit-prover.workspace = true
 provekit-verifier.workspace = true
 rayon = "1"
-taceo-poseidon2 = { version = "=0.3.1", default-features = false, features = ["bn254", "t3", "t4"] }
+taceo-poseidon2 = { version = "=0.3.1", default-features = false, features = ["bn254", "t3", "t8"] }
 ark-ff = { version = "=0.6.0", default-features = false }

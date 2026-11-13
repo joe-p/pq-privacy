@@ -1,9 +1,20 @@
+import algosdk from "algosdk";
 import { beforeAll, describe, expect, it } from "vitest";
 import { Localnet } from "@algosdk/future";
 import { UtxoStateClient } from "../generated/UtxoStateClient";
 
 const localnet = new Localnet();
 const MIN_BALANCE = 100_000n;
+const BN254_MOD =
+  21888242871839275222246405745257275088548364400416034343698204186575808495617n;
+
+/** Encode a 32-byte Algorand account the way the spend circuit does. */
+function spendAccountField(account: { address: algosdk.Address }): bigint {
+  const hex = Array.from(account.address.publicKey, (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+  return BigInt("0x" + hex) % BN254_MOD;
+}
 
 beforeAll(async () => {
   try {
@@ -63,7 +74,31 @@ async function bootstrap(
 
 async function senderKeys(appClient: UtxoStateClient): Promise<string[]> {
   const boxes = await appClient.state.box();
-  return boxes.maps.senders.map((entry) => entry.key);
+  return boxes.maps.teeSenders.map((entry) => entry.key);
+}
+
+/**
+ * Build the zero-ALGO payment that authorizes a spend.
+ *
+ * The contract binds the account revealed by the spend proof to this
+ * transaction's sender. ARC-4 transaction arguments are placed before the app
+ * call in the group, so this payment only authorizes; the fee-coverage payment
+ * that follows the app call pays the group fee.
+ */
+async function authorizationPayment(
+  appClient: UtxoStateClient,
+  sender: DeployedApp["sender"],
+): Promise<algosdk.TransactionWithSigner> {
+  const suggestedParams = await localnet.algod.getTransactionParams().do();
+  const txn = algosdk.makePaymentTxnWithSuggestedParamsFromObject({
+    sender: sender.address,
+    receiver: appClient.appAddress,
+    amount: 0n,
+    closeRemainderTo: appClient.appAddress,
+    suggestedParams: { ...suggestedParams, flatFee: true, fee: 0n },
+  });
+
+  return { txn, signer: sender.txnSigner };
 }
 
 async function rotateSender(
@@ -141,6 +176,8 @@ async function spend(
     fee?: bigint;
     nullifiers: bigint[];
     outs: bigint[];
+    spendAccount?: bigint;
+    spendAccountSigner?: DeployedApp["sender"];
   },
 ) {
   const roots =
@@ -149,13 +186,18 @@ async function spend(
       : params.roots;
   const epochs =
     params.epochs ?? (await defaultEpochs(appClient, params.nullifiers.length));
+  const spendAccount = params.spendAccount ?? spendAccountField(sender);
+  const authPayment = await authorizationPayment(
+    appClient,
+    params.spendAccountSigner ?? sender,
+  );
 
   return localnet
     .composer()
     .addMethodCall(
       appClient.params.spend({
         sender,
-        // The sender may have no ALGO; the next transaction covers the group fee.
+        // The sender may have no ALGO; the authorization payment covers the fee.
         staticFee: 0n,
         args: {
           utxoRoots: roots,
@@ -163,6 +205,8 @@ async function spend(
           utxoFees: params.fee ?? 200_000n,
           nullifiers: params.nullifiers,
           outs: params.outs,
+          utxoSpendAccount: spendAccount,
+          utxoSpendAccountTxn: authPayment,
         },
       }),
     )
@@ -231,6 +275,7 @@ async function withdraw(
     outs: bigint[];
     recipient: string;
     amount: bigint;
+    spendAccount?: bigint;
   },
 ) {
   const roots =
@@ -239,13 +284,15 @@ async function withdraw(
       : params.roots;
   const epochs =
     params.epochs ?? (await defaultEpochs(appClient, params.nullifiers.length));
+  const spendAccount = params.spendAccount ?? spendAccountField(sender);
+  const authPayment = await authorizationPayment(appClient, sender);
 
   return localnet
     .composer()
     .addMethodCall(
       appClient.params.withdraw({
         sender,
-        // The sender may have no ALGO; the next transaction covers the group fee.
+        // The sender may have no ALGO; the authorization payment covers the fee.
         staticFee: 0n,
         args: {
           utxoRoots: roots,
@@ -253,6 +300,8 @@ async function withdraw(
           utxoFees: params.fee ?? 200_000n,
           nullifiers: params.nullifiers,
           outs: params.outs,
+          utxoSpendAccount: spendAccount,
+          utxoSpendAccountTxn: authPayment,
           recipient: params.recipient,
           withdrawAmount: params.amount,
         },
@@ -597,6 +646,62 @@ describe("UtxoState e2e", () => {
         outs: [43n, 44n],
       }),
     ).rejects.toThrow(/txn must be sent from authorized sender/);
+  });
+
+  it("spends notes bound to the signing account", async () => {
+    const { appClient, creator, sender } = await deployApp();
+    await bootstrap(appClient, creator, [sender]);
+
+    // The contract only sees the spend account the proof reveals; a spend whose
+    // revealed account matches the authorization transaction's sender is
+    // allowed.
+    await spend(appClient, sender, {
+      roots: [await lastRoot(appClient)],
+      nullifiers: [411n, 412n],
+      outs: [413n, 414n],
+      spendAccount: spendAccountField(sender),
+    });
+
+    const boxes = await appClient.state.box();
+    const storedNullifiers = boxes.maps.nullifiers.map((entry) => entry.key);
+    expect(storedNullifiers).toEqual(expect.arrayContaining([411n, 412n]));
+  });
+
+  it("rejects a spend account that does not match the authorization sender", async () => {
+    const { appClient, creator, sender } = await deployApp();
+    await bootstrap(appClient, creator, [sender]);
+
+    const other = await localnet.generateAccount({ fund: 1_000_000n });
+
+    await expect(
+      spend(appClient, sender, {
+        roots: [await lastRoot(appClient)],
+        nullifiers: [421n, 422n],
+        outs: [423n, 424n],
+        // The proof reveals the TEE account, but the grouped authorization
+        // payment comes from a different account.
+        spendAccount: spendAccountField(sender),
+        spendAccountSigner: other,
+      }),
+    ).rejects.toThrow(/spend account does not match txn sender/);
+  });
+
+  it("spends notes created without a spend account", async () => {
+    const { appClient, creator, sender } = await deployApp();
+    await bootstrap(appClient, creator, [sender]);
+
+    // The zero address is a deliberate opt-out: no on-chain account binding is
+    // checked, so the spend only relies on the zero-knowledge proof.
+    await spend(appClient, sender, {
+      roots: [await lastRoot(appClient)],
+      nullifiers: [431n, 432n],
+      outs: [433n, 434n],
+      spendAccount: 0n,
+    });
+
+    const boxes = await appClient.state.box();
+    const storedNullifiers = boxes.maps.nullifiers.map((entry) => entry.key);
+    expect(storedNullifiers).toEqual(expect.arrayContaining([431n, 432n]));
   });
 
   it("lets the current sender rotate the sender role", async () => {

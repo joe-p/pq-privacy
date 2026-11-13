@@ -21,12 +21,18 @@ fn check_inputs<let IN: u32>(
     in_index: [Field; IN],
     merkle_roots: [Field; IN],
     nullifiers: [Field; IN],
+    spend_account: Field,
 ) -> Field {
     let mut in_total: Field = 0;
 
     for i in 0..IN {
         let owner_address = crate::note::owner_address(in_spend_secret[i]);
-        let leaf = crate::note::note_leaf(owner_address, in_amount[i] as Field, in_blinding[i]);
+        let leaf = crate::note::note_leaf(
+            owner_address,
+            in_amount[i] as Field,
+            in_blinding[i],
+            spend_account,
+        );
         assert(
             crate::merkle::root(leaf, in_path[i], in_index[i]) == merkle_roots[i],
             "input is not in the Merkle tree",
@@ -54,6 +60,7 @@ fn check_outputs<let OUT: u32>(
     out_receiver_address: [Field; OUT],
     out_amount: [u64; OUT],
     out_blinding: [Field; OUT],
+    out_spend_account: [Field; OUT],
     output_leaves: [Field; OUT],
 ) -> Field {
     let mut out_total: Field = 0;
@@ -63,6 +70,7 @@ fn check_outputs<let OUT: u32>(
             out_receiver_address[i],
             out_amount[i] as Field,
             out_blinding[i],
+            out_spend_account[i],
         );
         assert(leaf == output_leaves[i], "output leaf mismatch");
 
@@ -80,7 +88,7 @@ fn check_outputs<let OUT: u32>(
 //
 // Private inputs describe the notes being spent and the notes being created.
 // Public inputs are one Merkle root per input, the input nullifiers, the output
-// note commitments, and the public fee.
+// note commitments, the public fee, and the input notes' spend account.
 //
 // Value conservation is:
 //
@@ -103,11 +111,13 @@ pub fn spend<let IN: u32, let OUT: u32>(
     out_receiver_address: [Field; OUT],
     out_amount: [u64; OUT],
     out_blinding: [Field; OUT],
+    out_spend_account: [Field; OUT],
     // Public transaction data.
     merkle_roots: [Field; IN],
     nullifiers: [Field; IN],
     output_leaves: [Field; OUT],
     fee: u64,
+    spend_account: Field,
 ) {
     let in_total = check_inputs(
         in_spend_secret,
@@ -117,11 +127,13 @@ pub fn spend<let IN: u32, let OUT: u32>(
         in_index,
         merkle_roots,
         nullifiers,
+        spend_account,
     );
     let out_total = check_outputs(
         out_receiver_address,
         out_amount,
         out_blinding,
+        out_spend_account,
         output_leaves,
     );
 
@@ -141,6 +153,7 @@ pub fn deposit<let OUT: u32>(
     out_receiver_address: [Field; OUT],
     out_amount: [u64; OUT],
     out_blinding: [Field; OUT],
+    out_spend_account: [Field; OUT],
     // Public transaction data.
     output_leaves: [Field; OUT],
     deposit_amount: u64,
@@ -149,6 +162,7 @@ pub fn deposit<let OUT: u32>(
         out_receiver_address,
         out_amount,
         out_blinding,
+        out_spend_account,
         output_leaves,
     );
 
@@ -179,6 +193,7 @@ pub fn withdraw<let IN: u32, let OUT: u32>(
     out_receiver_address: [Field; OUT],
     out_amount: [u64; OUT],
     out_blinding: [Field; OUT],
+    out_spend_account: [Field; OUT],
     // Public transaction data.
     merkle_roots: [Field; IN],
     nullifiers: [Field; IN],
@@ -186,6 +201,7 @@ pub fn withdraw<let IN: u32, let OUT: u32>(
     withdraw_recipient: [u64; 4],
     withdraw_amount: u64,
     fee: u64,
+    spend_account: Field,
 ) {
     let _ = withdraw_recipient;
 
@@ -197,11 +213,13 @@ pub fn withdraw<let IN: u32, let OUT: u32>(
         in_index,
         merkle_roots,
         nullifiers,
+        spend_account,
     );
     let out_total = check_outputs(
         out_receiver_address,
         out_amount,
         out_blinding,
+        out_spend_account,
         output_leaves,
     );
 

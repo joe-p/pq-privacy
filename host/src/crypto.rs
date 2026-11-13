@@ -1,8 +1,9 @@
 use {
     crate::avm_poseidon2,
+    ark_ff::PrimeField,
     provekit_common::FieldElement as Fr,
     std::fmt::Write,
-    taceo_poseidon2::bn254::{t3, t4},
+    taceo_poseidon2::bn254::{t3, t8},
 };
 
 pub const DEPTH: usize = 20;
@@ -15,8 +16,47 @@ pub fn owner_address(spend_secret: Fr) -> Fr {
     t3::permutation(&[Fr::from(DOMAIN_OWNER), spend_secret, Fr::from(0)])[0]
 }
 
-pub fn note_leaf(owner: Fr, amount: Fr, blinding: Fr) -> Fr {
-    t4::permutation(&[Fr::from(DOMAIN_NOTE), owner, amount, blinding])[0]
+/// A note is bound to its owner, amount, blinding factor, and the Algorand
+/// account authorized to spend it.
+///
+/// The Noir circuit uses the width-8 permutation because the poseidon2 package
+/// has no width-5 permutation; the trailing slots are zero padding. The spend
+/// account starts private and is revealed when the note is spent.
+pub fn note_leaf(owner: Fr, amount: Fr, blinding: Fr, spend_account: Fr) -> Fr {
+    t8::permutation(&[
+        Fr::from(DOMAIN_NOTE),
+        owner,
+        amount,
+        blinding,
+        spend_account,
+        Fr::from(0),
+        Fr::from(0),
+        Fr::from(0),
+    ])[0]
+}
+
+/// Sample Algorand account A: the 32-byte ed25519 public key behind
+/// `ITU42VFZJOCFBPENA5WXGJW4NAXKRJAHQEU5MUQLGLLZOSNFQ2K24N3UR4`.
+pub const SAMPLE_ACCOUNT_A: [u8; 32] = [
+    0x44, 0xe9, 0xcd, 0x54, 0xb9, 0x4b, 0x84, 0x50, 0xbc, 0x8d, 0x07, 0x6d, 0x73, 0x26, 0xdc, 0x68,
+    0x2e, 0xa8, 0xa4, 0x07, 0x81, 0x29, 0xd6, 0x52, 0x0b, 0x32, 0xd7, 0x97, 0x49, 0xa5, 0x86, 0x95,
+];
+
+/// Sample Algorand account B: the 32-byte ed25519 public key behind
+/// `CJWO2LN7X7XVN5JYQXPC23WW4NUWA6QO6FVDBUJZ766A5HBHAHRIAHMX7U`.
+pub const SAMPLE_ACCOUNT_B: [u8; 32] = [
+    0x12, 0x6c, 0xed, 0x2d, 0xbf, 0xbf, 0xef, 0x56, 0xf5, 0x38, 0x85, 0xde, 0x2d, 0x6e, 0xd6, 0xe3,
+    0x69, 0x60, 0x7a, 0x0e, 0xf1, 0x6a, 0x30, 0xd1, 0x39, 0xff, 0xbc, 0x0e, 0x9c, 0x27, 0x01, 0xe2,
+];
+
+/// Encode a 32-byte Algorand account as the circuit's spend-account field.
+///
+/// The account does not fit in a BN254 field element, so the bytes are
+/// interpreted as a big-endian integer and reduced modulo the BN254 modulus.
+/// This is exactly the encoding the contract checks against a transaction
+/// sender: `BigUint(sender.bytes) % BN254_MOD`.
+pub fn account_field(address: &[u8; 32]) -> Fr {
+    Fr::from_be_bytes_mod_order(address)
 }
 
 pub fn nullifier(spend_secret: Fr, leaf: Fr) -> Fr {
