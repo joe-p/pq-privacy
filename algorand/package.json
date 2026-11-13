@@ -5,10 +5,10 @@
   "main": "index.js",
   "scripts": {
     "build": "pnpm build:contract && pnpm build:client",
-    "build:contract": "puya-ts contracts/utxo_state.algo.ts --out-dir ../.artifacts --output-arc56 --no-output-arc32 --no-output-teal --no-output-source-map",
-    "build:client": "algosdk-future .artifacts/UtxoState.arc56.json -o generated/UtxoStateClient.ts --app-client-import-path @algosdk/future --composer-import-path @algosdk/future",
+    "build:contract": "puya-ts contracts/privacy_pool.algo.ts --out-dir ../.artifacts --output-arc56 --no-output-arc32 --no-output-teal --no-output-source-map",
+    "build:client": "algosdk-future .artifacts/PrivacyPool.arc56.json -o generated/PrivacyPoolClient.ts --app-client-import-path @algosdk/future --composer-import-path @algosdk/future",
     "test": "pnpm build:client && vitest run",
-    "test:e2e": "pnpm build:client && vitest run test/utxo_state.e2e.test.ts",
+    "test:e2e": "pnpm build:client && vitest run test/privacy_pool.e2e.test.ts",
     "localnet:start": "algokit localnet start"
   },
   "keywords": [],

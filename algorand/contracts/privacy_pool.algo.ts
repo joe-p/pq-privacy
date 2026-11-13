@@ -20,7 +20,7 @@ const BN254_MOD = BigUint(
 );
 
 @contract({ avmVersion: 13 })
-export class UtxoState extends PoseidonBn254RotatingTree {
+export class PrivacyPool extends PoseidonBn254RotatingTree {
   nullifiers = BoxMap<Uint256, bytes<0>>({ keyPrefix: "n" });
 
   // Accounts authorized to submit state-changing calls. It is supplied at bootstrap
@@ -75,15 +75,15 @@ export class UtxoState extends PoseidonBn254RotatingTree {
     }
   }
 
-  bootstrap(senders: Account[]) {
+  bootstrap(teeSenders: Account[]) {
     assert(
       Txn.sender === Global.creatorAddress,
       "must be bootstrapped by creator",
     );
     assert(!this.zeroHashes.exists, "Merkle tree already initialized");
 
-    for (const sender of senders) {
-      this.teeSenders(sender).create();
+    for (const teeSender of teeSenders) {
+      this.teeSenders(teeSender).create();
     }
 
     this.bootstrapTree();
@@ -97,45 +97,48 @@ export class UtxoState extends PoseidonBn254RotatingTree {
   }
 
   /**
-   * Assert the spend account revealed by the spend proof matches the sender of
-   * the grouped authorization transaction.
+   * Assert the owner chain address revealed by the spend proof matches the
+   * sender of the grouped authorization transaction.
    *
-   * `utxoSpendAccount` is the value the circuit reveals when the input notes are
-   * spent. It is committed into every input note at creation time, so it cannot
-   * be substituted here: the off-chain verifier only accepts a proof whose
-   * public inputs match. The contract's job is to bind that revealed value to an
-   * Algorand account that actually signed for the spend.
+   * `utxoOwnerChainAddress` is the value the circuit reveals when the input
+   * notes are spent. It is committed into every input note at creation time, so
+   * it cannot be substituted here: the off-chain verifier only accepts a proof
+   * whose public inputs match. The contract's job is to bind that revealed value
+   * to an Algorand account that actually signed for the spend.
    *
-   * The zero address is a deliberate opt-out: a note created with a zero spend
-   * account has no on-chain account binding, so the transaction sender check is
-   * skipped. Such notes can only be protected by the zero-knowledge proof.
+   * The zero address is a deliberate opt-out: a note created with a zero owner
+   * chain address has no on-chain address binding, so the transaction sender
+   * check is skipped. Such notes can only be protected by the zero-knowledge
+   * proof.
    */
-  private assertSpendAccount(
-    txnFromSpendAccount: gtxn.Transaction,
-    utxoSpendAccount: Uint256,
+  private assertOwnerChainAddress(
+    txnFromOwnerChainAddress: gtxn.Transaction,
+    utxoOwnerChainAddress: Uint256,
   ) {
     this.assertTeeSender();
 
-    const spendAccount = utxoSpendAccount.asBigUint();
+    const ownerChainAddress = utxoOwnerChainAddress.asBigUint();
 
-    if (spendAccount === BigUint(0)) {
+    if (ownerChainAddress === BigUint(0)) {
       return;
     }
 
     assert(
-      BigUint(txnFromSpendAccount.sender.bytes) % BN254_MOD === spendAccount,
-      "spend account does not match txn sender",
+      BigUint(txnFromOwnerChainAddress.sender.bytes) % BN254_MOD ===
+        ownerChainAddress,
+      "owner chain address does not match txn sender",
     );
   }
 
   /**
-   * Rotate the authorized sender. Only the current sender may hand off the role,
-   * which lets a TEE-generated account be replaced without recreating the app.
+   * Rotate the authorized TEE sender. Only the current sender may hand off the
+   * role, which lets a TEE-generated account be replaced without recreating the
+   * app.
    */
-  rotateSender(newSender: Account) {
+  rotateTeeSender(newTeeSender: Account) {
     this.assertTeeSender();
     this.teeSenders(Txn.sender).delete();
-    this.teeSenders(newSender).create();
+    this.teeSenders(newTeeSender).create();
   }
 
   /**
@@ -160,7 +163,7 @@ export class UtxoState extends PoseidonBn254RotatingTree {
   /** Validate one authenticated root per input note. */
   private assertValidRoots(
     utxoRoots: Uint256[],
-    utxoEpochs: uint64[],
+    rootEpochs: uint64[],
     inputCount: uint64,
   ) {
     assert(
@@ -168,13 +171,13 @@ export class UtxoState extends PoseidonBn254RotatingTree {
       "Root count must match nullifier count",
     );
     assert(
-      utxoEpochs.length === inputCount,
+      rootEpochs.length === inputCount,
       "Epoch count must match nullifier count",
     );
 
     for (let i: uint64 = 0; i < inputCount; i++) {
       assert(
-        this.isValidRootForEpoch(utxoEpochs[i], utxoRoots[i]),
+        this.isValidRootForEpoch(rootEpochs[i], utxoRoots[i]),
         "Invalid UTXO root",
       );
     }
@@ -187,20 +190,23 @@ export class UtxoState extends PoseidonBn254RotatingTree {
    * that root belongs to. Inputs may come from different epochs, which lets a
    * transaction combine notes created before and after a tree rotation.
    *
-   * The inputs must all have been committed to the same spend account, which the
-   * proof reveals as `utxoSpendAccount`.
+   * The inputs must all have been committed to the same owner chain address,
+   * which the proof reveals as `utxoOwnerChainAddress`.
    */
   spend(
     utxoRoots: Uint256[],
-    utxoEpochs: uint64[],
-    utxoFees: uint64,
+    rootEpochs: uint64[],
+    poolFee: uint64,
     nullifiers: Uint256[],
-    outs: Uint256[],
-    utxoSpendAccount: Uint256,
-    utxoSpendAccountTxn: gtxn.Transaction,
+    utxoLeaves: Uint256[],
+    utxoOwnerChainAddress: Uint256,
+    utxoOwnerChainAddressTxn: gtxn.Transaction,
   ) {
-    this.assertSpendAccount(utxoSpendAccountTxn, utxoSpendAccount);
-    this.assertValidRoots(utxoRoots, utxoEpochs, nullifiers.length);
+    this.assertOwnerChainAddress(
+      utxoOwnerChainAddressTxn,
+      utxoOwnerChainAddress,
+    );
+    this.assertValidRoots(utxoRoots, rootEpochs, nullifiers.length);
 
     const preMBR = Global.currentApplicationAddress.minBalance;
 
@@ -212,19 +218,19 @@ export class UtxoState extends PoseidonBn254RotatingTree {
 
     // The spend fee comes out of burned input-note value, so it reduces the
     // pool's outstanding note liability before any new leaves are appended.
-    this.reducePoolLiability(utxoFees);
+    this.reducePoolLiability(poolFee);
 
-    for (const out of outs) {
-      this.addLeaf(out);
+    for (const utxoLeaf of utxoLeaves) {
+      this.addLeaf(utxoLeaf);
     }
 
     const postMBR = Global.currentApplicationAddress.minBalance;
 
     const nullifierMbr: uint64 = postMBR - preMBR;
 
-    assert(utxoFees >= nullifierMbr, "Fees do not cover storage cost");
+    assert(poolFee >= nullifierMbr, "Fees do not cover storage cost");
 
-    this.maybeCoverFee(utxoFees - nullifierMbr);
+    this.maybeCoverFee(poolFee - nullifierMbr);
   }
 
   /**
@@ -234,7 +240,7 @@ export class UtxoState extends PoseidonBn254RotatingTree {
    * deposit proof. The deposited amount comes directly from the grouped payment,
    * so the contract does not trust a separate caller-supplied amount.
    */
-  deposit(payment: gtxn.PaymentTxn, outputLeaf: Uint256) {
+  deposit(payment: gtxn.PaymentTxn, utxoLeaf: Uint256) {
     this.assertTeeSender();
     assert(payment.amount > 0, "Deposit amount must be positive");
     assert(
@@ -243,31 +249,34 @@ export class UtxoState extends PoseidonBn254RotatingTree {
     );
 
     this.poolLiability.value += payment.amount;
-    this.addLeaf(outputLeaf);
+    this.addLeaf(utxoLeaf);
   }
 
   /**
    * Spend input notes, append optional change notes, and pay a public recipient.
    *
    * The creator calls this after validating a withdrawal proof whose public
-   * inputs include one `utxoRoot` per input, `nullifiers`, change `outs`,
-   * `recipient`, and `withdrawAmount`. The inner payment is atomic with the
-   * nullifier and tree updates.
+   * inputs include one `utxoRoot` per input, `nullifiers`, change
+   * `utxoLeaves`, `recipient`, and `withdrawAmount`. The inner payment is atomic
+   * with the nullifier and tree updates.
    */
   withdraw(
     utxoRoots: Uint256[],
-    utxoEpochs: uint64[],
-    utxoFees: uint64,
+    rootEpochs: uint64[],
+    poolFee: uint64,
     nullifiers: Uint256[],
-    outs: Uint256[],
-    utxoSpendAccount: Uint256,
-    utxoSpendAccountTxn: gtxn.Transaction,
+    utxoLeaves: Uint256[],
+    utxoOwnerChainAddress: Uint256,
+    utxoOwnerChainAddressTxn: gtxn.Transaction,
     recipient: Account,
     withdrawAmount: uint64,
   ) {
-    this.assertSpendAccount(utxoSpendAccountTxn, utxoSpendAccount);
+    this.assertOwnerChainAddress(
+      utxoOwnerChainAddressTxn,
+      utxoOwnerChainAddress,
+    );
     assert(withdrawAmount > 0, "Withdrawal amount must be positive");
-    this.assertValidRoots(utxoRoots, utxoEpochs, nullifiers.length);
+    this.assertValidRoots(utxoRoots, rootEpochs, nullifiers.length);
 
     const preMBR = Global.currentApplicationAddress.minBalance;
 
@@ -280,18 +289,18 @@ export class UtxoState extends PoseidonBn254RotatingTree {
     // Burned input-note value pays the withdrawal, fee, and change. Reduce the
     // tracked liability before appending change leaves so an automatic epoch
     // rotation is checked against the post-withdrawal liability.
-    this.reducePoolLiability(utxoFees);
+    this.reducePoolLiability(poolFee);
     this.reducePoolLiability(withdrawAmount);
 
-    for (const out of outs) {
-      this.addLeaf(out);
+    for (const utxoLeaf of utxoLeaves) {
+      this.addLeaf(utxoLeaf);
     }
 
     const postMBR = Global.currentApplicationAddress.minBalance;
 
     const nullifierMbr: uint64 = postMBR - preMBR;
 
-    assert(utxoFees >= nullifierMbr, "Fees do not cover storage cost");
+    assert(poolFee >= nullifierMbr, "Fees do not cover storage cost");
 
     // The app account backs every outstanding note. Never let a withdrawal take
     // it below the minimum balance required by its boxes or below the value of
@@ -309,6 +318,6 @@ export class UtxoState extends PoseidonBn254RotatingTree {
       })
       .submit();
 
-    this.maybeCoverFee(utxoFees - nullifierMbr);
+    this.maybeCoverFee(poolFee - nullifierMbr);
   }
 }

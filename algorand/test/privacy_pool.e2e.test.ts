@@ -1,15 +1,15 @@
 import algosdk from "algosdk";
 import { beforeAll, describe, expect, it } from "vitest";
 import { Localnet } from "@algosdk/future";
-import { UtxoStateClient } from "../generated/UtxoStateClient";
+import { PrivacyPoolClient } from "../generated/PrivacyPoolClient";
 
 const localnet = new Localnet();
 const MIN_BALANCE = 100_000n;
 const BN254_MOD =
   21888242871839275222246405745257275088548364400416034343698204186575808495617n;
 
-/** Encode a 32-byte Algorand account the way the spend circuit does. */
-function spendAccountField(account: { address: algosdk.Address }): bigint {
+/** Encode a 32-byte Algorand account the way the pool circuit does. */
+function ownerChainAddressField(account: { address: algosdk.Address }): bigint {
   const hex = Array.from(account.address.publicKey, (byte) =>
     byte.toString(16).padStart(2, "0"),
   ).join("");
@@ -30,8 +30,8 @@ beforeAll(async () => {
 type DeployedApp = {
   creator: Awaited<ReturnType<typeof localnet.generateAccount>>;
   sender: Awaited<ReturnType<typeof localnet.generateAccount>>;
-  appClient: UtxoStateClient;
-  appAddress: UtxoStateClient["appAddress"];
+  appClient: PrivacyPoolClient;
+  appAddress: PrivacyPoolClient["appAddress"];
 };
 
 async function deployApp(funding = 5_000_000n): Promise<DeployedApp> {
@@ -40,7 +40,7 @@ async function deployApp(funding = 5_000_000n): Promise<DeployedApp> {
   // the app's fee-coverage path, so the sender never needs its own balance.
   const sender = await localnet.generateAccount({ fund: 0n });
 
-  const { appClient, appAddress } = await UtxoStateClient.create.bare({
+  const { appClient, appAddress } = await PrivacyPoolClient.create.bare({
     algod: localnet.algod,
     sender: creator,
   });
@@ -60,19 +60,19 @@ async function deployApp(funding = 5_000_000n): Promise<DeployedApp> {
 }
 
 async function bootstrap(
-  appClient: UtxoStateClient,
+  appClient: PrivacyPoolClient,
   creator: DeployedApp["creator"],
-  senders: DeployedApp["sender"][],
+  teeSenders: DeployedApp["sender"][],
 ) {
   await appClient.call.bootstrap({
     sender: creator,
     args: {
-      senders: senders.map((sender) => sender.address.toString()),
+      teeSenders: teeSenders.map((teeSender) => teeSender.address.toString()),
     },
   });
 }
 
-async function senderKeys(appClient: UtxoStateClient): Promise<string[]> {
+async function senderKeys(appClient: PrivacyPoolClient): Promise<string[]> {
   const boxes = await appClient.state.box();
   return boxes.maps.teeSenders.map((entry) => entry.key);
 }
@@ -80,13 +80,13 @@ async function senderKeys(appClient: UtxoStateClient): Promise<string[]> {
 /**
  * Build the zero-ALGO payment that authorizes a spend.
  *
- * The contract binds the account revealed by the spend proof to this
- * transaction's sender. ARC-4 transaction arguments are placed before the app
- * call in the group, so this payment only authorizes; the fee-coverage payment
- * that follows the app call pays the group fee.
+ * The contract binds the owner chain address revealed by the spend proof to
+ * this transaction's sender. ARC-4 transaction arguments are placed before the
+ * app call in the group, so this payment only authorizes; the fee-coverage
+ * payment that follows the app call pays the group fee.
  */
 async function authorizationPayment(
-  appClient: UtxoStateClient,
+  appClient: PrivacyPoolClient,
   sender: DeployedApp["sender"],
 ): Promise<algosdk.TransactionWithSigner> {
   const suggestedParams = await localnet.algod.getTransactionParams().do();
@@ -101,26 +101,26 @@ async function authorizationPayment(
   return { txn, signer: sender.txnSigner };
 }
 
-async function rotateSender(
-  appClient: UtxoStateClient,
+async function rotateTeeSender(
+  appClient: PrivacyPoolClient,
   sender: DeployedApp["sender"],
-  newSender: DeployedApp["sender"],
+  newTeeSender: DeployedApp["sender"],
   feePayer?: DeployedApp["creator"],
 ) {
   if (!feePayer) {
-    return appClient.call.rotateSender({
+    return appClient.call.rotateTeeSender({
       sender,
-      args: { newSender: newSender.address.toString() },
+      args: { newTeeSender: newTeeSender.address.toString() },
     });
   }
 
   return localnet
     .composer()
     .addMethodCall(
-      appClient.params.rotateSender({
+      appClient.params.rotateTeeSender({
         sender,
         staticFee: 0n,
-        args: { newSender: newSender.address.toString() },
+        args: { newTeeSender: newTeeSender.address.toString() },
       }),
     )
     .addPayment({
@@ -132,13 +132,13 @@ async function rotateSender(
     .execute(localnet.algod);
 }
 
-async function currentEpoch(appClient: UtxoStateClient): Promise<bigint> {
+async function currentEpoch(appClient: PrivacyPoolClient): Promise<bigint> {
   const state = await appClient.state.global();
   return state.keys.epochId ?? 0n;
 }
 
 async function defaultEpochs(
-  appClient: UtxoStateClient,
+  appClient: PrivacyPoolClient,
   count: number,
 ): Promise<bigint[]> {
   const epoch = await currentEpoch(appClient);
@@ -146,7 +146,7 @@ async function defaultEpochs(
 }
 
 async function sealEpoch(
-  appClient: UtxoStateClient,
+  appClient: PrivacyPoolClient,
   sender: DeployedApp["sender"],
   feePayer: DeployedApp["creator"],
 ) {
@@ -168,28 +168,32 @@ async function sealEpoch(
 }
 
 async function spend(
-  appClient: UtxoStateClient,
+  appClient: PrivacyPoolClient,
   sender: DeployedApp["creator"],
   params: {
-    roots: bigint[];
+    utxoRoots: bigint[];
     epochs?: bigint[];
     fee?: bigint;
     nullifiers: bigint[];
-    outs: bigint[];
-    spendAccount?: bigint;
-    spendAccountSigner?: DeployedApp["sender"];
+    utxoLeaves: bigint[];
+    ownerChainAddress?: bigint;
+    ownerChainAddressSigner?: DeployedApp["sender"];
   },
 ) {
-  const roots =
-    params.roots.length === 1 && params.nullifiers.length > 1
-      ? Array.from({ length: params.nullifiers.length }, () => params.roots[0])
-      : params.roots;
+  const utxoRoots =
+    params.utxoRoots.length === 1 && params.nullifiers.length > 1
+      ? Array.from(
+          { length: params.nullifiers.length },
+          () => params.utxoRoots[0],
+        )
+      : params.utxoRoots;
   const epochs =
     params.epochs ?? (await defaultEpochs(appClient, params.nullifiers.length));
-  const spendAccount = params.spendAccount ?? spendAccountField(sender);
+  const ownerChainAddress =
+    params.ownerChainAddress ?? ownerChainAddressField(sender);
   const authPayment = await authorizationPayment(
     appClient,
-    params.spendAccountSigner ?? sender,
+    params.ownerChainAddressSigner ?? sender,
   );
 
   return localnet
@@ -200,13 +204,13 @@ async function spend(
         // The sender may have no ALGO; the authorization payment covers the fee.
         staticFee: 0n,
         args: {
-          utxoRoots: roots,
-          utxoEpochs: epochs,
-          utxoFees: params.fee ?? 200_000n,
+          utxoRoots,
+          rootEpochs: epochs,
+          poolFee: params.fee ?? 200_000n,
           nullifiers: params.nullifiers,
-          outs: params.outs,
-          utxoSpendAccount: spendAccount,
-          utxoSpendAccountTxn: authPayment,
+          utxoLeaves: params.utxoLeaves,
+          utxoOwnerChainAddress: ownerChainAddress,
+          utxoOwnerChainAddressTxn: authPayment,
         },
       }),
     )
@@ -221,12 +225,12 @@ async function spend(
 }
 
 async function deposit(
-  appClient: UtxoStateClient,
+  appClient: PrivacyPoolClient,
   creator: DeployedApp["creator"],
   sender: DeployedApp["sender"],
   params: {
     amount: bigint;
-    outputLeaf: bigint;
+    utxoLeaf: bigint;
     paymentReceiver?: string;
   },
 ) {
@@ -250,7 +254,7 @@ async function deposit(
             amount: params.amount,
             staticFee: 0n,
           },
-          outputLeaf: params.outputLeaf,
+          utxoLeaf: params.utxoLeaf,
         },
       }),
     )
@@ -265,26 +269,30 @@ async function deposit(
 }
 
 async function withdraw(
-  appClient: UtxoStateClient,
+  appClient: PrivacyPoolClient,
   sender: DeployedApp["creator"],
   params: {
-    roots: bigint[];
+    utxoRoots: bigint[];
     epochs?: bigint[];
     fee?: bigint;
     nullifiers: bigint[];
-    outs: bigint[];
+    utxoLeaves: bigint[];
     recipient: string;
     amount: bigint;
-    spendAccount?: bigint;
+    ownerChainAddress?: bigint;
   },
 ) {
-  const roots =
-    params.roots.length === 1 && params.nullifiers.length > 1
-      ? Array.from({ length: params.nullifiers.length }, () => params.roots[0])
-      : params.roots;
+  const utxoRoots =
+    params.utxoRoots.length === 1 && params.nullifiers.length > 1
+      ? Array.from(
+          { length: params.nullifiers.length },
+          () => params.utxoRoots[0],
+        )
+      : params.utxoRoots;
   const epochs =
     params.epochs ?? (await defaultEpochs(appClient, params.nullifiers.length));
-  const spendAccount = params.spendAccount ?? spendAccountField(sender);
+  const ownerChainAddress =
+    params.ownerChainAddress ?? ownerChainAddressField(sender);
   const authPayment = await authorizationPayment(appClient, sender);
 
   return localnet
@@ -295,13 +303,13 @@ async function withdraw(
         // The sender may have no ALGO; the authorization payment covers the fee.
         staticFee: 0n,
         args: {
-          utxoRoots: roots,
-          utxoEpochs: epochs,
-          utxoFees: params.fee ?? 200_000n,
+          utxoRoots,
+          rootEpochs: epochs,
+          poolFee: params.fee ?? 200_000n,
           nullifiers: params.nullifiers,
-          outs: params.outs,
-          utxoSpendAccount: spendAccount,
-          utxoSpendAccountTxn: authPayment,
+          utxoLeaves: params.utxoLeaves,
+          utxoOwnerChainAddress: ownerChainAddress,
+          utxoOwnerChainAddressTxn: authPayment,
           recipient: params.recipient,
           withdrawAmount: params.amount,
         },
@@ -317,11 +325,11 @@ async function withdraw(
     .execute(localnet.algod);
 }
 
-async function lastRoot(appClient: UtxoStateClient): Promise<bigint> {
+async function lastRoot(appClient: PrivacyPoolClient): Promise<bigint> {
   return appClient.state.keys.lastComputedRoot();
 }
 
-describe("UtxoState e2e", () => {
+describe("PrivacyPool e2e", () => {
   it("bootstraps the tree and seeds the empty root", async () => {
     const { appClient, creator, sender } = await deployApp();
 
@@ -339,14 +347,14 @@ describe("UtxoState e2e", () => {
     // that is still present in the recent-root cache.
     await deposit(appClient, creator, sender, {
       amount: 200_000n,
-      outputLeaf: 0n,
+      utxoLeaf: 0n,
     });
 
     // The empty root must be spendable immediately after bootstrap.
     await spend(appClient, sender, {
-      roots: [emptyRoot],
+      utxoRoots: [emptyRoot],
       nullifiers: [1n, 2n],
-      outs: [3n, 4n],
+      utxoLeaves: [3n, 4n],
     });
 
     const after = await appClient.state.global();
@@ -369,12 +377,12 @@ describe("UtxoState e2e", () => {
 
     await deposit(appClient, creator, sender, {
       amount: 200_000n,
-      outputLeaf: 0n,
+      utxoLeaf: 0n,
     });
     await spend(appClient, sender, {
-      roots: [emptyRoot],
+      utxoRoots: [emptyRoot],
       nullifiers: [5n],
-      outs: [0n],
+      utxoLeaves: [0n],
     });
 
     const state = await appClient.state.global();
@@ -415,7 +423,7 @@ describe("UtxoState e2e", () => {
 
     await deposit(appClient, creator, secondSender, {
       amount: 100_000n,
-      outputLeaf: 15n,
+      utxoLeaf: 15n,
     });
     expect((await appClient.state.global()).keys.treeIndex).toBe(1n);
   });
@@ -426,16 +434,16 @@ describe("UtxoState e2e", () => {
 
     const emptyRoot = await lastRoot(appClient);
     const nullifiers = [11n, 12n];
-    const outs = [13n, 14n];
+    const utxoLeaves = [13n, 14n];
 
     await deposit(appClient, creator, sender, {
       amount: 200_000n,
-      outputLeaf: 0n,
+      utxoLeaf: 0n,
     });
     await spend(appClient, sender, {
-      roots: [emptyRoot],
+      utxoRoots: [emptyRoot],
       nullifiers,
-      outs,
+      utxoLeaves,
     });
 
     const global = await appClient.state.global();
@@ -456,19 +464,19 @@ describe("UtxoState e2e", () => {
     const nullifiers = [21n, 22n];
     await deposit(appClient, creator, sender, {
       amount: 200_000n,
-      outputLeaf: 0n,
+      utxoLeaf: 0n,
     });
     await spend(appClient, sender, {
-      roots: [await lastRoot(appClient)],
+      utxoRoots: [await lastRoot(appClient)],
       nullifiers,
-      outs: [23n, 24n],
+      utxoLeaves: [23n, 24n],
     });
 
     await expect(
       spend(appClient, sender, {
-        roots: [await lastRoot(appClient)],
+        utxoRoots: [await lastRoot(appClient)],
         nullifiers,
-        outs: [25n, 26n],
+        utxoLeaves: [25n, 26n],
       }),
     ).rejects.toThrow(/Nullifier already exists/);
   });
@@ -479,9 +487,9 @@ describe("UtxoState e2e", () => {
 
     await expect(
       spend(appClient, sender, {
-        roots: [123_456_789n],
+        utxoRoots: [123_456_789n],
         nullifiers: [31n, 32n],
-        outs: [33n, 34n],
+        utxoLeaves: [33n, 34n],
       }),
     ).rejects.toThrow(/Invalid UTXO root/);
   });
@@ -492,7 +500,7 @@ describe("UtxoState e2e", () => {
 
     await deposit(appClient, creator, sender, {
       amount: 200_000n,
-      outputLeaf: 201n,
+      utxoLeaf: 201n,
     });
     const sealedRoot = await lastRoot(appClient);
     const sealedEpoch = await currentEpoch(appClient);
@@ -509,10 +517,10 @@ describe("UtxoState e2e", () => {
     expect(boxes.keys.rootCache).not.toContain(sealedRoot);
 
     await spend(appClient, sender, {
-      roots: [sealedRoot],
+      utxoRoots: [sealedRoot],
       epochs: [sealedEpoch],
       nullifiers: [202n],
-      outs: [203n],
+      utxoLeaves: [203n],
     });
 
     const stored = await appClient.state.box();
@@ -526,7 +534,7 @@ describe("UtxoState e2e", () => {
 
     await deposit(appClient, creator, sender, {
       amount: 300_000n,
-      outputLeaf: 301n,
+      utxoLeaf: 301n,
     });
     const firstEpoch = await currentEpoch(appClient);
     const firstRoot = await lastRoot(appClient);
@@ -535,7 +543,7 @@ describe("UtxoState e2e", () => {
 
     await deposit(appClient, creator, sender, {
       amount: 400_000n,
-      outputLeaf: 302n,
+      utxoLeaf: 302n,
     });
     const secondEpoch = await currentEpoch(appClient);
     const secondRoot = await lastRoot(appClient);
@@ -544,10 +552,10 @@ describe("UtxoState e2e", () => {
     expect(firstRoot).not.toBe(secondRoot);
 
     await spend(appClient, sender, {
-      roots: [firstRoot, secondRoot],
+      utxoRoots: [firstRoot, secondRoot],
       epochs: [firstEpoch, secondEpoch],
       nullifiers: [303n, 304n],
-      outs: [305n, 306n],
+      utxoLeaves: [305n, 306n],
     });
 
     const state = await appClient.state.global();
@@ -564,7 +572,7 @@ describe("UtxoState e2e", () => {
 
     await deposit(appClient, creator, sender, {
       amount: 500n,
-      outputLeaf: 401n,
+      utxoLeaf: 401n,
     });
     const sealedRoot = await lastRoot(appClient);
     const sealedEpoch = await currentEpoch(appClient);
@@ -574,10 +582,10 @@ describe("UtxoState e2e", () => {
     // The root is sealed under the previous epoch, not the current one.
     await expect(
       spend(appClient, sender, {
-        roots: [sealedRoot],
+        utxoRoots: [sealedRoot],
         epochs: [sealedEpoch + 1n],
         nullifiers: [402n],
-        outs: [403n],
+        utxoLeaves: [403n],
       }),
     ).rejects.toThrow(/Invalid UTXO root/);
   });
@@ -589,19 +597,19 @@ describe("UtxoState e2e", () => {
 
     await expect(
       spend(appClient, sender, {
-        roots: [root],
+        utxoRoots: [root],
         epochs: [0n, 0n],
         nullifiers: [501n],
-        outs: [502n],
+        utxoLeaves: [502n],
       }),
     ).rejects.toThrow(/Epoch count must match nullifier count/);
 
     await expect(
       spend(appClient, sender, {
-        roots: [root, root],
+        utxoRoots: [root, root],
         epochs: [0n, 0n],
         nullifiers: [503n],
-        outs: [504n],
+        utxoLeaves: [504n],
       }),
     ).rejects.toThrow(/Root count must match nullifier count/);
   });
@@ -612,7 +620,7 @@ describe("UtxoState e2e", () => {
 
     await deposit(appClient, creator, sender, {
       amount: 400_000n,
-      outputLeaf: 601n,
+      utxoLeaf: 601n,
     });
     const sealedRoot = await lastRoot(appClient);
     const sealedEpoch = await currentEpoch(appClient);
@@ -620,10 +628,10 @@ describe("UtxoState e2e", () => {
 
     const recipient = await localnet.generateAccount({ fund: 0n });
     await withdraw(appClient, sender, {
-      roots: [sealedRoot],
+      utxoRoots: [sealedRoot],
       epochs: [sealedEpoch],
       nullifiers: [602n],
-      outs: [603n],
+      utxoLeaves: [603n],
       recipient: recipient.address.toString(),
       amount: 200_000n,
     });
@@ -641,9 +649,9 @@ describe("UtxoState e2e", () => {
 
     await expect(
       spend(appClient, other, {
-        roots: [await lastRoot(appClient)],
+        utxoRoots: [await lastRoot(appClient)],
         nullifiers: [41n, 42n],
-        outs: [43n, 44n],
+        utxoLeaves: [43n, 44n],
       }),
     ).rejects.toThrow(/txn must be sent from authorized sender/);
   });
@@ -652,14 +660,20 @@ describe("UtxoState e2e", () => {
     const { appClient, creator, sender } = await deployApp();
     await bootstrap(appClient, creator, [sender]);
 
-    // The contract only sees the spend account the proof reveals; a spend whose
-    // revealed account matches the authorization transaction's sender is
-    // allowed.
+    // Fund the spend fee with a real note so the burned input value covers it.
+    await deposit(appClient, creator, sender, {
+      amount: 200_000n,
+      utxoLeaf: 0n,
+    });
+
+    // The contract only sees the owner chain address the proof reveals; a
+    // spend whose revealed address matches the authorization transaction's
+    // sender is allowed.
     await spend(appClient, sender, {
-      roots: [await lastRoot(appClient)],
+      utxoRoots: [await lastRoot(appClient)],
       nullifiers: [411n, 412n],
-      outs: [413n, 414n],
-      spendAccount: spendAccountField(sender),
+      utxoLeaves: [413n, 414n],
+      ownerChainAddress: ownerChainAddressField(sender),
     });
 
     const boxes = await appClient.state.box();
@@ -667,7 +681,7 @@ describe("UtxoState e2e", () => {
     expect(storedNullifiers).toEqual(expect.arrayContaining([411n, 412n]));
   });
 
-  it("rejects a spend account that does not match the authorization sender", async () => {
+  it("rejects an owner chain address that does not match the authorization sender", async () => {
     const { appClient, creator, sender } = await deployApp();
     await bootstrap(appClient, creator, [sender]);
 
@@ -675,28 +689,33 @@ describe("UtxoState e2e", () => {
 
     await expect(
       spend(appClient, sender, {
-        roots: [await lastRoot(appClient)],
+        utxoRoots: [await lastRoot(appClient)],
         nullifiers: [421n, 422n],
-        outs: [423n, 424n],
+        utxoLeaves: [423n, 424n],
         // The proof reveals the TEE account, but the grouped authorization
         // payment comes from a different account.
-        spendAccount: spendAccountField(sender),
-        spendAccountSigner: other,
+        ownerChainAddress: ownerChainAddressField(sender),
+        ownerChainAddressSigner: other,
       }),
-    ).rejects.toThrow(/spend account does not match txn sender/);
+    ).rejects.toThrow(/owner chain address does not match txn sender/);
   });
 
-  it("spends notes created without a spend account", async () => {
+  it("spends notes created without an owner chain address", async () => {
     const { appClient, creator, sender } = await deployApp();
     await bootstrap(appClient, creator, [sender]);
 
-    // The zero address is a deliberate opt-out: no on-chain account binding is
+    await deposit(appClient, creator, sender, {
+      amount: 200_000n,
+      utxoLeaf: 0n,
+    });
+
+    // The zero address is a deliberate opt-out: no on-chain address binding is
     // checked, so the spend only relies on the zero-knowledge proof.
     await spend(appClient, sender, {
-      roots: [await lastRoot(appClient)],
+      utxoRoots: [await lastRoot(appClient)],
       nullifiers: [431n, 432n],
-      outs: [433n, 434n],
-      spendAccount: 0n,
+      utxoLeaves: [433n, 434n],
+      ownerChainAddress: 0n,
     });
 
     const boxes = await appClient.state.box();
@@ -712,11 +731,11 @@ describe("UtxoState e2e", () => {
 
     // The zero-balance sender hands off to the creator, with the creator
     // sponsoring the group fee for this non-fee-covering call.
-    await rotateSender(appClient, sender, creator, creator);
+    await rotateTeeSender(appClient, sender, creator, creator);
     expect(await senderKeys(appClient)).toEqual([creator.address.toString()]);
 
     const other = await localnet.generateAccount({ fund: 1_000_000n });
-    await expect(rotateSender(appClient, other, sender)).rejects.toThrow(
+    await expect(rotateTeeSender(appClient, other, sender)).rejects.toThrow(
       /txn must be sent from authorized sender/,
     );
   });
@@ -727,10 +746,10 @@ describe("UtxoState e2e", () => {
 
     await expect(
       spend(appClient, sender, {
-        roots: [await lastRoot(appClient)],
+        utxoRoots: [await lastRoot(appClient)],
         fee: 0n,
         nullifiers: [51n, 52n],
-        outs: [53n, 54n],
+        utxoLeaves: [53n, 54n],
       }),
     ).rejects.toThrow(/Fees do not cover storage cost/);
   });
@@ -741,7 +760,7 @@ describe("UtxoState e2e", () => {
 
     await deposit(appClient, creator, sender, {
       amount: 300_000n,
-      outputLeaf: 55n,
+      utxoLeaf: 55n,
     });
 
     // Measure the storage cost of two nullifier boxes from a valid spend, then
@@ -750,10 +769,10 @@ describe("UtxoState e2e", () => {
       .accountInformation(appAddress.toString())
       .do();
     await spend(appClient, sender, {
-      roots: [await lastRoot(appClient)],
+      utxoRoots: [await lastRoot(appClient)],
       fee: 200_000n,
       nullifiers: [56n, 57n],
-      outs: [58n, 59n],
+      utxoLeaves: [58n, 59n],
     });
     const accountAfter = await localnet.algod
       .accountInformation(appAddress.toString())
@@ -763,10 +782,10 @@ describe("UtxoState e2e", () => {
 
     await expect(
       spend(appClient, sender, {
-        roots: [await lastRoot(appClient)],
+        utxoRoots: [await lastRoot(appClient)],
         fee: nullifierMbr + 1n,
         nullifiers: [551n, 552n],
-        outs: [553n, 554n],
+        utxoLeaves: [553n, 554n],
       }),
     ).rejects.toThrow(/Coverage does not cover network fee/);
   });
@@ -778,7 +797,7 @@ describe("UtxoState e2e", () => {
     const beforeRoot = await lastRoot(appClient);
     await deposit(appClient, creator, sender, {
       amount: 100n,
-      outputLeaf: 61n,
+      utxoLeaf: 61n,
     });
 
     const state = await appClient.state.global();
@@ -795,7 +814,7 @@ describe("UtxoState e2e", () => {
             receiver: appClient.appAddress,
             amount: 100n,
           },
-          outputLeaf: 62n,
+          utxoLeaf: 62n,
         },
       }),
     ).rejects.toThrow(/txn must be sent from authorized sender/);
@@ -806,7 +825,7 @@ describe("UtxoState e2e", () => {
     await bootstrap(appClient, creator, [sender]);
 
     await expect(
-      deposit(appClient, creator, sender, { amount: 0n, outputLeaf: 63n }),
+      deposit(appClient, creator, sender, { amount: 0n, utxoLeaf: 63n }),
     ).rejects.toThrow(/Deposit amount must be positive/);
   });
 
@@ -819,7 +838,7 @@ describe("UtxoState e2e", () => {
       deposit(appClient, creator, sender, {
         amount: 200_000n,
         paymentReceiver: other.address.toString(),
-        outputLeaf: 65n,
+        utxoLeaf: 65n,
       }),
     ).rejects.toThrow(/Deposit payment must be sent to app/);
   });
@@ -830,16 +849,16 @@ describe("UtxoState e2e", () => {
 
     await deposit(appClient, creator, sender, {
       amount: 500_000n,
-      outputLeaf: 74n,
+      utxoLeaf: 74n,
     });
     const recipient = await localnet.generateAccount({ fund: 0n });
     const nullifiers = [71n, 72n];
-    const outs = [73n];
+    const utxoLeaves = [73n];
 
     await withdraw(appClient, sender, {
-      roots: [await lastRoot(appClient)],
+      utxoRoots: [await lastRoot(appClient)],
       nullifiers,
-      outs,
+      utxoLeaves,
       recipient: recipient.address.toString(),
       amount: 200_000n,
     });
@@ -861,9 +880,9 @@ describe("UtxoState e2e", () => {
 
     await expect(
       withdraw(appClient, sender, {
-        roots: [await lastRoot(appClient)],
+        utxoRoots: [await lastRoot(appClient)],
         nullifiers: [81n, 82n],
-        outs: [83n],
+        utxoLeaves: [83n],
         recipient: recipient.address.toString(),
         amount: 0n,
       }),
@@ -875,15 +894,15 @@ describe("UtxoState e2e", () => {
     await bootstrap(appClient, creator, [sender]);
     await deposit(appClient, creator, sender, {
       amount: 100_000n,
-      outputLeaf: 90n,
+      utxoLeaf: 90n,
     });
     const recipient = await localnet.generateAccount({ fund: 0n });
 
     await expect(
       withdraw(appClient, sender, {
-        roots: [await lastRoot(appClient)],
+        utxoRoots: [await lastRoot(appClient)],
         nullifiers: [91n, 92n],
-        outs: [93n],
+        utxoLeaves: [93n],
         recipient: recipient.address.toString(),
         amount: 100_000_000n,
       }),
@@ -896,26 +915,26 @@ describe("UtxoState e2e", () => {
 
     await deposit(appClient, creator, sender, {
       amount: 1_000_000n,
-      outputLeaf: 801n,
+      utxoLeaf: 801n,
     });
     expect((await appClient.state.global()).keys.poolLiability).toBe(
       1_000_000n,
     );
 
     await spend(appClient, sender, {
-      roots: [await lastRoot(appClient)],
+      utxoRoots: [await lastRoot(appClient)],
       fee: 200_000n,
       nullifiers: [802n],
-      outs: [803n],
+      utxoLeaves: [803n],
     });
     expect((await appClient.state.global()).keys.poolLiability).toBe(800_000n);
 
     const recipient = await localnet.generateAccount({ fund: 0n });
     await withdraw(appClient, sender, {
-      roots: [await lastRoot(appClient)],
+      utxoRoots: [await lastRoot(appClient)],
       fee: 200_000n,
       nullifiers: [804n],
-      outs: [805n],
+      utxoLeaves: [805n],
       recipient: recipient.address.toString(),
       amount: 250_000n,
     });
@@ -932,11 +951,11 @@ describe("UtxoState e2e", () => {
 
     await deposit(appClient, creator, sender, {
       amount: 1_000_000n,
-      outputLeaf: 701n,
+      utxoLeaf: 701n,
     });
     await deposit(appClient, creator, sender, {
       amount: 1_000_000n,
-      outputLeaf: 702n,
+      utxoLeaf: 702n,
     });
 
     const sealedRoot = await lastRoot(appClient);
@@ -972,11 +991,11 @@ describe("UtxoState e2e", () => {
     // The sealed note remains withdrawable after paying for the new storage.
     const recipient = await localnet.generateAccount({ fund: 0n });
     await withdraw(appClient, sender, {
-      roots: [sealedRoot],
+      utxoRoots: [sealedRoot],
       epochs: [sealedEpoch],
       fee: 200_000n,
       nullifiers: [703n],
-      outs: [],
+      utxoLeaves: [],
       recipient: recipient.address.toString(),
       amount: 1_800_000n,
     });
@@ -987,16 +1006,16 @@ describe("UtxoState e2e", () => {
     await bootstrap(appClient, creator, [sender]);
     await deposit(appClient, creator, sender, {
       amount: 100_000n,
-      outputLeaf: 100n,
+      utxoLeaf: 100n,
     });
     const recipient = await localnet.generateAccount({ fund: 0n });
 
     await expect(
       withdraw(appClient, sender, {
-        roots: [await lastRoot(appClient)],
+        utxoRoots: [await lastRoot(appClient)],
         fee: 0n,
         nullifiers: [101n, 102n],
-        outs: [103n],
+        utxoLeaves: [103n],
         recipient: recipient.address.toString(),
         amount: 1_000n,
       }),

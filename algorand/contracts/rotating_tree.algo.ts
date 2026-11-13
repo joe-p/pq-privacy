@@ -216,7 +216,7 @@ export class PoseidonBn254RotatingTree extends RotatingMerkleTree {
     // AVM BN254t2 is gnark's Poseidon2 width-2 permutation (6 full + 50
     // partial rounds) in Merkle-Damgard mode. Because the AVM consumes one
     // 32-byte block per compression, a 64-byte input performs two compression
-    // steps starting from the zero IV. `circuit/spend/src/avm_poseidon2.nr`
+    // steps starting from the zero IV. `circuit/pool/src/avm_poseidon2.nr`
     // replicates this construction exactly; it is not the same as Noir's
     // t3([left, right, 0]) sponge permutation.
     return new Uint256(

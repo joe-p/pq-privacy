@@ -55,7 +55,7 @@ packages:
 ```text
 circuit/
   Nargo.toml          # Noir workspace
-  spend/              # generic spend/deposit/withdraw library
+  pool/               # generic note/Merkle/spend/deposit/withdraw library
   spend_2x2/          # 2-in / 2-out private transfer
   deposit/            # 0-in / 1-out deposit
   withdraw/           # 2-in / 1-out withdrawal (one change note)
@@ -69,33 +69,33 @@ shape.
 Each UTXO is a note commitment:
 
 ```text
-owner_hash  = Poseidon2::t3([DOMAIN_OWNER, spend_secret, 0])[0]
-note_leaf = Poseidon2::t8([
-  DOMAIN_NOTE, owner_hash, amount, blinding, spend_account, 0, 0, 0,
+owner_hash  = Poseidon2::t3([DOMAIN_OWNER, owner_secret_preimage, 0])[0]
+note_commitment = Poseidon2::t8([
+  DOMAIN_NOTE, owner_hash, amount, blinding, owner_chain_address, 0, 0, 0,
 ])[0]
 ```
 
-For an input note, `owner_hash` commits to the sender's `spend_secret`. For an
-output note, it is the receiver's `owner_hash`, so the receiver learns the
-opening out of band. Spending an input proves knowledge of `spend_secret`, which
-remains a private signal.
+For an input note, `owner_hash` commits to the sender's
+`owner_secret_preimage`. For an output note, it is the receiver's `owner_hash`,
+so the receiver learns the opening out of band. Spending an input proves
+knowledge of `owner_secret_preimage`, which remains a private signal.
 
-`spend_account` is the 32-byte Algorand account authorized to spend the note,
-interpreted as a big-endian integer and reduced modulo the BN254 modulus. It is
-private when the note is created and revealed as a public input when the note is
-spent, so a note cannot be redirected to a different account after the fact. The
-width-8 permutation is used because the Noir poseidon2 package has no width-5
-permutation; the trailing slots are zero padding.
+`owner_chain_address` is the 32-byte Algorand address authorized to spend the
+note, interpreted as a big-endian integer and reduced modulo the BN254 modulus.
+It is private when the note is created and revealed as a public input when the
+note is spent, so a note cannot be redirected to a different address after the
+fact. The width-8 permutation is used because the Noir poseidon2 package has no
+width-5 permutation; the trailing slots are zero padding.
 
-A `spend_account` of zero is the Algorand zero address and means the note opts
-out of on-chain account binding. Such notes can only be protected by the
-zero-knowledge proof, since the contract has no account to check the spend
+An `owner_chain_address` of zero is the Algorand zero address and means the note
+opts out of on-chain address binding. Such notes can only be protected by the
+zero-knowledge proof, since the contract has no address to check the spend
 against.
 
 Merkle nodes use the AVM `poseidon2 BN254t2` construction so the same roots can
 be computed on-chain: gnark's Poseidon2 width-2 permutation with 6 full and 50
 partial rounds, in Merkle-Damgard mode over 32-byte blocks. The Noir
-implementation lives in `circuit/spend/src/avm_poseidon2.nr`; it is deliberately
+implementation lives in `circuit/pool/src/avm_poseidon2.nr`; it is deliberately
 different from the `t3`/`t4` permutations used for notes and nullifiers.
 
 ### Spend
@@ -103,19 +103,19 @@ different from the `t3`/`t4` permutations used for notes and nullifiers.
 A spend proves all of the following:
 
 1. Each input note exists in the depth-20 Merkle tree at its public
-   `merkle_roots[i]`. Inputs may use different roots, so notes created in
+   `utxo_roots[i]`. Inputs may use different roots, so notes created in
    different tree epochs can be spent together.
-2. The prover knows the owner secret for each input note.
+2. The prover knows the owner secret preimage for each input note.
 3. The two public `nullifiers` are correctly derived:
 
    ```text
-   nullifier = Poseidon2::t3([DOMAIN_NULLIFIER, spend_secret, note_leaf])[0]
+   nullifier = Poseidon2::t3([DOMAIN_NULLIFIER, owner_secret_preimage, note_commitment])[0]
    ```
 
-4. The two public `output_leaves` commit to the private receiver, amount,
-   blinding, and spend account of each output.
-5. Both input notes committed to the public `spend_account`, which is the
-   account revealed by spending them.
+4. The two public `utxo_leaves` commit to the private owner hash, amount,
+   blinding, and owner chain address of each output.
+5. Both input notes committed to the public `owner_chain_address`, which is the
+   address revealed by spending them.
 6. Value conservation holds:
 
    ```text
@@ -128,18 +128,18 @@ A spend proves all of the following:
 Public inputs are, in order:
 
 ```text
-merkle_roots[0]
-merkle_roots[1]
+utxo_roots[0]
+utxo_roots[1]
 nullifiers[0]
 nullifiers[1]
-output_leaves[0]
-output_leaves[1]
+utxo_leaves[0]
+utxo_leaves[1]
 fee
-spend_account
+owner_chain_address
 ```
 
-`spend_account` is a single value for the whole spend, so all input notes must
-have been created with the same one. The Algorand contract binds it to the
+`owner_chain_address` is a single value for the whole spend, so all input notes
+must have been created with the same one. The Algorand contract binds it to the
 sender of the grouped authorization payment; see the contract section below.
 
 ### Deposit
@@ -148,25 +148,25 @@ A deposit has no input notes. It creates one output note whose amount equals the
 public deposit amount:
 
 ```text
-note_leaf == Poseidon2::t8([
-  DOMAIN_NOTE, receiver, deposit_amount, blinding, spend_account, 0, 0, 0,
+note_commitment == Poseidon2::t8([
+  DOMAIN_NOTE, owner_hash, deposit_amount, blinding, owner_chain_address, 0, 0, 0,
 ])[0]
 ```
 
-The receiver hash, blinding factor, and spend account stay private, while
-`output_leaf` and `deposit_amount` are public. This proves that the commitment
-appended to the tree really represents the deposited amount. The spend account is
-only revealed later, when the deposited note is spent.
+The owner hash, blinding factor, and owner chain address stay private, while
+`utxo_leaf` and `deposit_amount` are public. This proves that the commitment
+appended to the tree really represents the deposited amount. The owner chain
+address is only revealed later, when the deposited note is spent.
 
 Public inputs are:
 
 ```text
-output_leaf
+utxo_leaf
 deposit_amount
 ```
 
 The `deposit` package is a one-note deposit. The generic `deposit<OUT>` function
-in `circuit/spend/src/lib.nr` also supports multiple output notes whose amounts
+in `circuit/pool/src/lib.nr` also supports multiple output notes whose amounts
 sum to `deposit_amount`.
 
 ### Withdrawal
@@ -183,24 +183,24 @@ in_amount[0] + in_amount[1]
 Set `change_amount` to zero to withdraw the full remaining balance. The public
 `withdraw_recipient` is the recipient's 32-byte Algorand address encoded as four
 big-endian `u64` limbs, which binds the payout destination to the proof. The
-change note commits to its own, private spend account; the circuit does not
-require it to be the same account that is spending the inputs.
+change note commits to its own, private owner chain address; the circuit does not
+require it to be the same address that is spending the inputs.
 
 Public inputs are, in order:
 
 ```text
-merkle_roots[0]
-merkle_roots[1]
+utxo_roots[0]
+utxo_roots[1]
 nullifiers[0]
 nullifiers[1]
-output_leaf
+utxo_leaf
 withdraw_recipient[0]
 withdraw_recipient[1]
 withdraw_recipient[2]
 withdraw_recipient[3]
 withdraw_amount
 fee
-spend_account
+owner_chain_address
 ```
 
 Amounts, senders, receivers, change-note blindings, Merkle paths, and index
@@ -416,70 +416,70 @@ ProveKit workflow and `artifacts/*.pkp`/`*.pkv` files are untouched.
 values. The important private fields are:
 
 ```text
-in_spend_secret[2]        sender spending secrets
-in_amount[2]              input amounts (u64)
-in_blinding[2]            input note blindings
-in_path[2][20]            Merkle authentication paths
-in_index[2]               leaf indices
+in_owner_secret_preimage[2]  owner secret preimages
+in_amount[2]                 input amounts (u64)
+in_blinding[2]               input note blindings
+in_path[2][20]               Merkle authentication paths
+in_leaf_index[2]             leaf indices
 
-out_receiver_hash[2]      output note owner hashes
-out_amount[2]             output amounts (u64)
-out_blinding[2]           output note blindings
-out_spend_account[2]      output note spend accounts (BN254 fields)
+out_owner_hash[2]            output note owner hashes
+out_amount[2]                output amounts (u64)
+out_blinding[2]              output note blindings
+out_owner_chain_address[2]   output note owner chain addresses (BN254 fields)
 ```
 
 The public fields are:
 
 ```text
-merkle_roots[2]
+utxo_roots[2]
 nullifiers[2]
-output_leaves[2]
+utxo_leaves[2]
 fee
-spend_account
+owner_chain_address
 ```
 
-`spend_account` is the account committed into the input notes, revealed by
+`owner_chain_address` is the address committed into the input notes, revealed by
 spending them. The sample witness derives it from the 32-byte public key of the
 Algorand address `ITU42VFZJOCFBPENA5WXGJW4NAXKRJAHQEU5MUQLGLLZOSNFQ2K24N3UR4`;
-the host functions in `host/src/crypto.rs` reduce real account addresses the same
+the host functions in `host/src/crypto.rs` reduce real Algorand addresses the same
 way.
 
-`merkle_roots[i]` is the root the `i`-th input was proven against. The two
+`utxo_roots[i]` is the root the `i`-th input was proven against. The two
 roots may differ when the inputs come from different tree epochs.
 
 `circuit/deposit/Prover.toml` contains the private
-`out_receiver_hash`, `out_amount`, `out_blinding`, and `out_spend_account`,
-plus the public `output_leaf` and `deposit_amount`.
+`out_owner_hash`, `out_amount`, `out_blinding`, and `out_owner_chain_address`,
+plus the public `utxo_leaf` and `deposit_amount`.
 
-`circuit/withdraw/Prover.toml` uses the same input-note and `spend_account`
-fields as the spend, plus a private change note (`out_receiver_hash`,
-`out_amount`, `out_blinding`, `out_spend_account`) and the public `output_leaf`,
+`circuit/withdraw/Prover.toml` uses the same input-note and `owner_chain_address`
+fields as the spend, plus a private change note (`out_owner_hash`,
+`out_amount`, `out_blinding`, `out_owner_chain_address`) and the public `utxo_leaf`,
 `withdraw_recipient`, `withdraw_amount`, and `fee`.
 
-The Rust host computes the same Poseidon2 note, Merkle, nullifier, and output
-leaf values as the Noir circuits. Use `host/src/crypto.rs` as the reference
+The Rust host computes the same Poseidon2 note, Merkle, nullifier, and UTXO leaf
+values as the Noir circuits. Use `host/src/crypto.rs` as the reference
 implementation when building a real tree/witness service.
 
 ## Contract
 
-The Algorand contract in `algorand/contracts/utxo_state.algo.ts` exposes:
+The Algorand contract in `algorand/contracts/privacy_pool.algo.ts` exposes:
 
 ```text
-createApplication(sender)
-rotateSender(newSender)
-deposit(payment, outputLeaf)
+bootstrap(teeSenders)
+rotateTeeSender(newTeeSender)
+deposit(payment, utxoLeaf)
 sealEpoch()
-spend(utxoRoots, utxoEpochs, utxoFees, nullifiers, outs, utxoSpendAccount, utxoSpendAccountTxn)
-withdraw(utxoRoots, utxoEpochs, utxoFees, nullifiers, outs, utxoSpendAccount, utxoSpendAccountTxn, recipient, withdrawAmount)
+spend(utxoRoots, rootEpochs, poolFee, nullifiers, utxoLeaves, utxoOwnerChainAddress, utxoOwnerChainAddressTxn)
+withdraw(utxoRoots, rootEpochs, poolFee, nullifiers, utxoLeaves, utxoOwnerChainAddress, utxoOwnerChainAddressTxn, recipient, withdrawAmount)
 ```
 
-The authorized sender is stored separately from the app creator and is supplied
-as an argument to `createApplication(sender)`. It can be any account, not necessarily the
-creator. The current sender can rotate it with `rotateSender` without recreating
-the app or changing ownership. All other state-changing methods require the
-current sender. The contract does not verify zk proofs on-chain; the sender (the
-verifier/relayer account) validates the proof first and then submits only the
-verified public inputs.
+The authorized TEE senders are stored separately from the app creator and are
+supplied as an argument to `bootstrap(teeSenders)`. They can be any accounts, not
+necessarily the creator. The current sender can rotate itself with
+`rotateTeeSender` without recreating the app or changing ownership. All other
+state-changing methods require the current sender. The contract does not verify
+zk proofs on-chain; the sender (the verifier/relayer account) validates the
+proof first and then submits only the verified public inputs.
 
 - `deposit` reads the deposit amount from the grouped payment, checks that the payment goes to the app, then appends the deposit commitment to the tree.
 - `sealEpoch` seals the current tree as an epoch and starts a fresh tree. It is
@@ -496,13 +496,14 @@ verified public inputs.
   any excess to the existing grouped fee-coverage helper. A sender with no ALGO
   can therefore submit these calls when the next transaction in the group is a
   zero-amount payment back to the app.
-- `spend` and `withdraw` take `utxoSpendAccount`, the account the proof reveals
-  from the input notes, and `utxoSpendAccountTxn`, a grouped transaction whose
-  sender must be that account. The contract reduces the sender's 32-byte address
-  modulo the BN254 modulus and compares, so the account binding is enforced
-  on-chain and not only by the verifier. A zero `utxoSpendAccount` skips the
-  check and leaves the note protected by the proof alone; any transaction may be
-  passed as `utxoSpendAccountTxn` in that case.
+- `spend` and `withdraw` take `utxoOwnerChainAddress`, the address the proof
+  reveals from the input notes, and `utxoOwnerChainAddressTxn`, a grouped
+  transaction whose sender must be that address. The contract reduces the
+  sender's 32-byte address modulo the BN254 modulus and compares, so the address
+  binding is enforced on-chain and not only by the verifier. A zero
+  `utxoOwnerChainAddress` skips the check and leaves the note protected by the
+  proof alone; any transaction may be passed as `utxoOwnerChainAddressTxn` in
+  that case.
 
 Roots from the current epoch are checked against the recent-root cache. Roots
 from older epochs are checked against the final root stored in that epoch's box,
@@ -511,8 +512,8 @@ so rotating the tree never makes unspent notes unspendable.
 ## Notes
 
 - Use a fresh, high-entropy blinding factor for every note.
-- The owner secret must be high entropy; the note commitment is public and a
-  low-entropy secret could be brute-forced.
+- The owner secret preimage must be high entropy; the note commitment is public
+  and a low-entropy secret could be brute-forced.
 - A real pool must also handle encrypted note delivery so receivers learn the
   openings of their output notes.
 - Deposits are not spendable until their note commitment has been appended to
@@ -543,7 +544,7 @@ pnpm test:e2e
 
 The test suite compiles the contract and regenerates the typed ARC-56 client
 before running, so no separate build step is required. The generated
-`generated/UtxoStateClient.ts` client is built with the
+`generated/PrivacyPoolClient.ts` client is built with the
 [`@algosdk/typed-client-generator`](https://github.com/algorandfoundation/algosdk-future-ts/tree/main/packages/generator)
 (`algosdk-future`) CLI.
 

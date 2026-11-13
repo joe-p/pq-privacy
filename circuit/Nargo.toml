@@ -1,2 +1,2 @@
 [workspace]
-members = ["spend", "spend_2x2", "deposit", "withdraw"]
+members = ["pool", "spend_2x2", "deposit", "withdraw"]

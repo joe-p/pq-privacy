@@ -2,9 +2,7 @@ pub mod avm_poseidon2;
 pub mod merkle;
 pub mod note;
 
-pub use merkle::DEPTH;
-
-use merkle::DEPTH as MERKLE_DEPTH;
+pub use merkle::MERKLE_DEPTH;
 
 // Validate the private input notes against their public Merkle roots and
 // nullifiers, returning the total input value.
@@ -14,31 +12,31 @@ use merkle::DEPTH as MERKLE_DEPTH;
 // the same root, but the circuit only requires each note to be included in the
 // root supplied for that input.
 fn check_inputs<let IN: u32>(
-    in_spend_secret: [Field; IN],
+    in_owner_secret_preimage: [Field; IN],
     in_amount: [u64; IN],
     in_blinding: [Field; IN],
     in_path: [[Field; MERKLE_DEPTH]; IN],
-    in_index: [Field; IN],
-    merkle_roots: [Field; IN],
+    in_leaf_index: [Field; IN],
+    utxo_roots: [Field; IN],
     nullifiers: [Field; IN],
-    spend_account: Field,
+    owner_chain_address: Field,
 ) -> Field {
     let mut in_total: Field = 0;
 
     for i in 0..IN {
-        let owner_hash = crate::note::owner_hash(in_spend_secret[i]);
-        let leaf = crate::note::note_leaf(
-            owner_hash,
+        let input_owner_hash = crate::note::owner_hash(in_owner_secret_preimage[i]);
+        let leaf = crate::note::note_commitment(
+            input_owner_hash,
             in_amount[i] as Field,
             in_blinding[i],
-            spend_account,
+            owner_chain_address,
         );
         assert(
-            crate::merkle::root(leaf, in_path[i], in_index[i]) == merkle_roots[i],
+            crate::merkle::root(leaf, in_path[i], in_leaf_index[i]) == utxo_roots[i],
             "input is not in the Merkle tree",
         );
         assert(
-            crate::note::nullifier(in_spend_secret[i], leaf) == nullifiers[i],
+            crate::note::nullifier(in_owner_secret_preimage[i], leaf) == nullifiers[i],
             "input nullifier mismatch",
         );
 
@@ -57,27 +55,27 @@ fn check_inputs<let IN: u32>(
 // Validate the private output notes against their public commitments, returning
 // the total output value.
 fn check_outputs<let OUT: u32>(
-    out_receiver_hash: [Field; OUT],
+    out_owner_hash: [Field; OUT],
     out_amount: [u64; OUT],
     out_blinding: [Field; OUT],
-    out_spend_account: [Field; OUT],
-    output_leaves: [Field; OUT],
+    out_owner_chain_address: [Field; OUT],
+    utxo_leaves: [Field; OUT],
 ) -> Field {
     let mut out_total: Field = 0;
 
     for i in 0..OUT {
-        let leaf = crate::note::note_leaf(
-            out_receiver_hash[i],
+        let leaf = crate::note::note_commitment(
+            out_owner_hash[i],
             out_amount[i] as Field,
             out_blinding[i],
-            out_spend_account[i],
+            out_owner_chain_address[i],
         );
-        assert(leaf == output_leaves[i], "output leaf mismatch");
+        assert(leaf == utxo_leaves[i], "utxo leaf mismatch");
 
         out_total += out_amount[i] as Field;
 
         for j in i + 1..OUT {
-            assert(output_leaves[i] != output_leaves[j], "duplicate output leaf");
+            assert(utxo_leaves[i] != utxo_leaves[j], "duplicate utxo leaf");
         }
     }
 
@@ -88,7 +86,7 @@ fn check_outputs<let OUT: u32>(
 //
 // Private inputs describe the notes being spent and the notes being created.
 // Public inputs are one Merkle root per input, the input nullifiers, the output
-// note commitments, the public fee, and the input notes' spend account.
+// note commitments, the public fee, and the input notes' owner chain address.
 //
 // Value conservation is:
 //
@@ -102,39 +100,39 @@ fn check_outputs<let OUT: u32>(
 // small `main.nr` wrapper that fixes `IN` and `OUT`.
 pub fn spend<let IN: u32, let OUT: u32>(
     // Private: input notes being spent.
-    in_spend_secret: [Field; IN],
+    in_owner_secret_preimage: [Field; IN],
     in_amount: [u64; IN],
     in_blinding: [Field; IN],
     in_path: [[Field; MERKLE_DEPTH]; IN],
-    in_index: [Field; IN],
+    in_leaf_index: [Field; IN],
     // Private: output notes being created.
-    out_receiver_hash: [Field; OUT],
+    out_owner_hash: [Field; OUT],
     out_amount: [u64; OUT],
     out_blinding: [Field; OUT],
-    out_spend_account: [Field; OUT],
+    out_owner_chain_address: [Field; OUT],
     // Public transaction data.
-    merkle_roots: [Field; IN],
+    utxo_roots: [Field; IN],
     nullifiers: [Field; IN],
-    output_leaves: [Field; OUT],
+    utxo_leaves: [Field; OUT],
     fee: u64,
-    spend_account: Field,
+    owner_chain_address: Field,
 ) {
     let in_total = check_inputs(
-        in_spend_secret,
+        in_owner_secret_preimage,
         in_amount,
         in_blinding,
         in_path,
-        in_index,
-        merkle_roots,
+        in_leaf_index,
+        utxo_roots,
         nullifiers,
-        spend_account,
+        owner_chain_address,
     );
     let out_total = check_outputs(
-        out_receiver_hash,
+        out_owner_hash,
         out_amount,
         out_blinding,
-        out_spend_account,
-        output_leaves,
+        out_owner_chain_address,
+        utxo_leaves,
     );
 
     // Casting each amount to Field is safe because each amount is a u64. For
@@ -150,20 +148,20 @@ pub fn spend<let IN: u32, let OUT: u32>(
 // so the contract can append the commitments without learning who owns them.
 pub fn deposit<let OUT: u32>(
     // Private: output notes being created by the deposit.
-    out_receiver_hash: [Field; OUT],
+    out_owner_hash: [Field; OUT],
     out_amount: [u64; OUT],
     out_blinding: [Field; OUT],
-    out_spend_account: [Field; OUT],
+    out_owner_chain_address: [Field; OUT],
     // Public transaction data.
-    output_leaves: [Field; OUT],
+    utxo_leaves: [Field; OUT],
     deposit_amount: u64,
 ) {
     let out_total = check_outputs(
-        out_receiver_hash,
+        out_owner_hash,
         out_amount,
         out_blinding,
-        out_spend_account,
-        output_leaves,
+        out_owner_chain_address,
+        utxo_leaves,
     );
 
     assert(out_total == deposit_amount as Field, "deposit amount mismatch");
@@ -184,43 +182,43 @@ pub fn deposit<let OUT: u32>(
 // A withdrawal that spends the whole input can set the change amount to zero.
 pub fn withdraw<let IN: u32, let OUT: u32>(
     // Private: input notes being spent.
-    in_spend_secret: [Field; IN],
+    in_owner_secret_preimage: [Field; IN],
     in_amount: [u64; IN],
     in_blinding: [Field; IN],
     in_path: [[Field; MERKLE_DEPTH]; IN],
-    in_index: [Field; IN],
+    in_leaf_index: [Field; IN],
     // Private: change notes being created.
-    out_receiver_hash: [Field; OUT],
+    out_owner_hash: [Field; OUT],
     out_amount: [u64; OUT],
     out_blinding: [Field; OUT],
-    out_spend_account: [Field; OUT],
+    out_owner_chain_address: [Field; OUT],
     // Public transaction data.
-    merkle_roots: [Field; IN],
+    utxo_roots: [Field; IN],
     nullifiers: [Field; IN],
-    output_leaves: [Field; OUT],
+    utxo_leaves: [Field; OUT],
     withdraw_recipient: [u64; 4],
     withdraw_amount: u64,
     fee: u64,
-    spend_account: Field,
+    owner_chain_address: Field,
 ) {
     let _ = withdraw_recipient;
 
     let in_total = check_inputs(
-        in_spend_secret,
+        in_owner_secret_preimage,
         in_amount,
         in_blinding,
         in_path,
-        in_index,
-        merkle_roots,
+        in_leaf_index,
+        utxo_roots,
         nullifiers,
-        spend_account,
+        owner_chain_address,
     );
     let out_total = check_outputs(
-        out_receiver_hash,
+        out_owner_hash,
         out_amount,
         out_blinding,
-        out_spend_account,
-        output_leaves,
+        out_owner_chain_address,
+        utxo_leaves,
     );
 
     assert(
