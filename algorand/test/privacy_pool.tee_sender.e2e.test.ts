@@ -134,9 +134,8 @@ describe('TeeSender logic sig', () => {
       )
       .execute(localnet.algod)
 
-    const state = await appClient.state.global()
-    expect(state.keys.treeIndex).toBe(1n)
-    expect(state.keys.poolLiability).toBe(DEPOSIT_AMOUNT)
+    expect((await appClient.state.keys.utxoState()).treeIndex).toBe(1n)
+    expect((await appClient.state.global()).keys.poolLiability).toBe(DEPOSIT_AMOUNT)
   })
 
   it('spends with an attested spend proof', async () => {
@@ -170,9 +169,10 @@ describe('TeeSender logic sig', () => {
       .execute(localnet.algod)
     expect(result.confirmedRound).toBeGreaterThan(0n)
 
-    const state = await appClient.state.global()
-    expect(state.keys.treeIndex).toBe(3n)
-    expect(state.keys.poolLiability).toBe(DEPOSIT_AMOUNT - DEFAULT_POOL_FEE)
+    expect((await appClient.state.keys.utxoState()).treeIndex).toBe(3n)
+    expect((await appClient.state.global()).keys.poolLiability).toBe(
+      DEPOSIT_AMOUNT - DEFAULT_POOL_FEE,
+    )
 
     const boxes = await appClient.state.box()
     expect(boxes.maps.nullifiers.map((entry) => entry.key)).toEqual(expect.arrayContaining([1_002n, 1_003n]))
@@ -209,9 +209,10 @@ describe('TeeSender logic sig', () => {
       .addPayment(feeCoverage())
       .execute(localnet.algod)
 
-    const state = await appClient.state.global()
-    expect(state.keys.treeIndex).toBe(4n)
-    expect(state.keys.poolLiability).toBe(DEPOSIT_AMOUNT - DEFAULT_POOL_FEE - DEFAULT_POOL_FEE - WITHDRAWN)
+    expect((await appClient.state.keys.utxoState()).treeIndex).toBe(4n)
+    expect((await appClient.state.global()).keys.poolLiability).toBe(
+      DEPOSIT_AMOUNT - DEFAULT_POOL_FEE - DEFAULT_POOL_FEE - WITHDRAWN,
+    )
   })
 
   it('rejects an attestation whose signature was tampered with', async () => {

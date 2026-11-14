@@ -862,6 +862,25 @@ spend(zkVerifierTxn, utxoOwnerChainAddressTxn, rootEpochs)
 withdraw(zkVerifierTxn, utxoOwnerChainAddressTxn, rootEpochs, recipient)
 ```
 
+The note tree is addressed by four box keys - `state`, `rootCache`, `zeroHashes`
+and the `epochBoxes` prefix - which are compiler constants in
+`privacy_pool.algo.ts` (`utxoTree()`). No call carries them, and every box access
+resolves to a fixed key. A pool app has one note tree: a second tree later gets
+its own keys and its own methods, since the tree's keys are baked into the
+program rather than into growable state.
+
+Because those keys are not readable from chain state, the contract also declares
+`utxoState`, `utxoRootCache`, `utxoZeroHashes` and `utxoEpochBoxes` members that
+nothing reads or writes. They are pure ARC-56 metadata: the compiler publishes
+the tree's box keys, box types and the `TreeState` layout from them, which is how
+a client - and the test suite - finds and decodes the tree. Unused declarations
+cost no bytecode and no min balance; only boxes that are actually created do.
+
+The tree's own mutable state - rotating index, epoch counter, last root and the
+subtree frontier - lives in the tree's `state` box rather than in global state,
+so a tree operation costs one box read and one box write and the app's declared
+schema stays free of tree storage.
+
 The authorized TEE senders are stored separately from the app creator and are
 supplied as an argument to `bootstrap`. They can be any accounts, not
 necessarily the creator. The set is fixed at bootstrap: there is no way to add
@@ -932,11 +951,11 @@ from older epochs are checked against the final root stored in that epoch's box,
 so rotating the tree never makes unspent notes unspendable.
 
 A sealed-epoch withdrawal touches eight boxes (two nullifiers, the epoch box, the
-two authorization boxes and the three tree boxes), which with the recipient
-account is one reference over the AVM's limit of eight per app call. Paying a
-distinct recipient from a sealed epoch therefore needs either the zero-hash and
-subtree boxes merged or an AVM access list; the contract tests pay the pool
-itself in that case.
+two authorization boxes and the tree's state, root-cache and zero-hash boxes),
+which with the recipient account is one reference over the AVM's limit of eight
+per app call. Paying a distinct recipient from a sealed epoch therefore needs
+either fewer boxes or an AVM access list; the contract tests pay the pool itself
+in that case.
 
 ### The TEE sender attests to the public inputs
 
@@ -977,11 +996,12 @@ prevent.
 
 Two consequences of an lsig sender:
 
-- The program only approves the three methods above plus the pool's zero-amount
-  fee-coverage payment, which can only move the TEE's balance into the pool. It
-  refuses `sealEpoch`, because the enclave signs proof statements and an epoch
-  seal is not one of them. Sealing still happens automatically when the tree
-  fills.
+- The program only approves the three proof methods above plus the pool's
+  zero-amount fee-coverage payment, which can only move the TEE's balance into
+  the pool. It refuses `sealEpoch`, because the enclave signs proof statements
+  and an epoch seal is not one of them. Sealing still happens automatically when
+  the tree fills; an operator that needs to seal a partial epoch has to be
+  allowlisted as a TEE sender in its own right.
 - The enclave also produces an ML-DSA-65 signature over the same statement. The
   logic sig will verify that half too once the AVM can, which lengthens the
   attestation prefix (`TEE_SIGNATURE_SIZE` in `privacy_pool.algo.ts`).

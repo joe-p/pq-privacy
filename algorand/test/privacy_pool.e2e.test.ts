@@ -27,10 +27,10 @@ describe("PrivacyPool e2e", () => {
 
     await bootstrap(appClient, creator, [sender]);
 
-    const state = await appClient.state.global();
-    expect(state.keys.treeIndex).toBe(0n);
-    expect(state.keys.epochId).toBe(0n);
-    expect(state.keys.rootCounter).toBe(1n);
+    const tree = await appClient.state.keys.utxoState();
+    expect(tree.treeIndex).toBe(0n);
+    expect(tree.epochId).toBe(0n);
+    expect(tree.rootCounter).toBe(1n);
 
     const emptyRoot = await lastRoot(appClient);
     expect(emptyRoot).not.toBe(0n);
@@ -49,9 +49,8 @@ describe("PrivacyPool e2e", () => {
       utxoLeaves: [3n, 4n],
     });
 
-    const after = await appClient.state.global();
-    expect(after.keys.treeIndex).toBe(3n);
-    expect(after.keys.poolLiability).toBe(0n);
+    expect((await appClient.state.keys.utxoState()).treeIndex).toBe(3n);
+    expect((await appClient.state.global()).keys.poolLiability).toBe(0n);
     expect(await lastRoot(appClient)).not.toBe(emptyRoot);
 
     // The app covered the group fee, so the zero-balance sender is still empty.
@@ -77,9 +76,8 @@ describe("PrivacyPool e2e", () => {
       utxoLeaves: [0n, 0n],
     });
 
-    const state = await appClient.state.global();
-    expect(state.keys.treeIndex).toBe(3n);
-    expect(state.keys.poolLiability).toBe(0n);
+    expect((await appClient.state.keys.utxoState()).treeIndex).toBe(3n);
+    expect((await appClient.state.global()).keys.poolLiability).toBe(0n);
     expect(await lastRoot(appClient)).toBe(emptyRoot);
   });
 
@@ -88,7 +86,7 @@ describe("PrivacyPool e2e", () => {
     await bootstrap(appClient, creator, [sender]);
 
     await expect(bootstrap(appClient, creator, [sender])).rejects.toThrow(
-      /Merkle tree already initialized/,
+      /tree already bootstrapped/,
     );
   });
 
@@ -117,7 +115,7 @@ describe("PrivacyPool e2e", () => {
       amount: 100_000n,
       utxoLeaf: 15n,
     });
-    expect((await appClient.state.global()).keys.treeIndex).toBe(1n);
+    expect((await appClient.state.keys.utxoState()).treeIndex).toBe(1n);
   });
 
   it("records nullifiers and appends output leaves", async () => {
@@ -138,10 +136,10 @@ describe("PrivacyPool e2e", () => {
       utxoLeaves,
     });
 
-    const global = await appClient.state.global();
-    expect(global.keys.treeIndex).toBe(3n);
-    expect(global.keys.rootCounter).toBe(4n);
-    expect(global.keys.poolLiability).toBe(0n);
+    const tree = await appClient.state.keys.utxoState();
+    expect(tree.treeIndex).toBe(3n);
+    expect(tree.rootCounter).toBe(4n);
+    expect((await appClient.state.global()).keys.poolLiability).toBe(0n);
     expect(await lastRoot(appClient)).not.toBe(emptyRoot);
 
     const boxes = await appClient.state.box();
@@ -199,14 +197,15 @@ describe("PrivacyPool e2e", () => {
 
     await sealEpoch(appClient, sender, creator);
 
-    const afterSeal = await appClient.state.global();
-    expect(afterSeal.keys.epochId).toBe(sealedEpoch + 1n);
-    expect(afterSeal.keys.treeIndex).toBe(0n);
+    const afterSeal = await appClient.state.keys.utxoState();
+    expect(afterSeal.epochId).toBe(sealedEpoch + 1n);
+    expect(afterSeal.treeIndex).toBe(0n);
 
     // Rotation clears the recent-root cache, so this root can only be accepted
     // through the sealed epoch box.
-    const boxes = await appClient.state.box();
-    expect(boxes.keys.rootCache).not.toContain(sealedRoot);
+    expect(await appClient.state.keys.utxoRootCache()).not.toContain(sealedRoot);
+    const sealedBox = await appClient.state.maps.utxoEpochBoxes.value(sealedEpoch / 32n);
+    expect(sealedBox[Number(sealedEpoch % 32n)]).toBe(sealedRoot);
 
     await spend(appClient, sender, {
       utxoRoots: [sealedRoot],
@@ -250,8 +249,7 @@ describe("PrivacyPool e2e", () => {
       utxoLeaves: [305n, 306n],
     });
 
-    const state = await appClient.state.global();
-    expect(state.keys.treeIndex).toBe(3n);
+    expect((await appClient.state.keys.utxoState()).treeIndex).toBe(3n);
 
     const boxes = await appClient.state.box();
     const storedNullifiers = boxes.maps.nullifiers.map((entry) => entry.key);
@@ -483,8 +481,7 @@ describe("PrivacyPool e2e", () => {
       utxoLeaf: 61n,
     });
 
-    const state = await appClient.state.global();
-    expect(state.keys.treeIndex).toBe(1n);
+    expect((await appClient.state.keys.utxoState()).treeIndex).toBe(1n);
     expect(await lastRoot(appClient)).not.toBe(beforeRoot);
 
     const other = await localnet.generateAccount({ fund: 1_000_000n });
@@ -549,9 +546,8 @@ describe("PrivacyPool e2e", () => {
       amount: 200_000n,
     });
 
-    const state = await appClient.state.global();
-    expect(state.keys.treeIndex).toBe(2n);
-    expect(state.keys.poolLiability).toBe(100_000n);
+    expect((await appClient.state.keys.utxoState()).treeIndex).toBe(2n);
+    expect((await appClient.state.global()).keys.poolLiability).toBe(100_000n);
     expect(await lastRoot(appClient)).not.toBe(0n);
 
     const boxes = await appClient.state.box();
@@ -628,11 +624,11 @@ describe("PrivacyPool e2e", () => {
   });
 
   it("requires epoch box storage to be funded separately from deposits", async () => {
-    // Fund only enough for the initial tree, then add two 1-ALGO deposits. With
-    // no surplus left, sealing would have to consume note backing to pay for
-    // the epoch box.
+    // Fund only enough for the initial tree plus less slack than an epoch box
+    // needs, then add two 1-ALGO deposits. Sealing would have to consume note
+    // backing to pay for the epoch box.
     const { appClient, creator, sender, appAddress } =
-      await deployApp(1_300_000n);
+      await deployApp(1_500_000n);
     await bootstrap(appClient, creator, [sender]);
 
     await deposit(appClient, creator, sender, {
@@ -646,18 +642,18 @@ describe("PrivacyPool e2e", () => {
 
     const sealedRoot = await lastRoot(appClient);
     const sealedEpoch = await currentEpoch(appClient);
-    const beforeFailedSeal = await appClient.state.global();
+    const beforeFailedSeal = await appClient.state.keys.utxoState();
 
     await expect(sealEpoch(appClient, sender, creator)).rejects.toThrow(
       /Epoch storage must be funded separately from deposits/,
     );
 
-    const afterFailedSeal = await appClient.state.global();
-    expect(afterFailedSeal.keys.epochId).toBe(beforeFailedSeal.keys.epochId);
-    expect(afterFailedSeal.keys.treeIndex).toBe(
-      beforeFailedSeal.keys.treeIndex,
+    const afterFailedSeal = await appClient.state.keys.utxoState();
+    expect(afterFailedSeal.epochId).toBe(beforeFailedSeal.epochId);
+    expect(afterFailedSeal.treeIndex).toBe(beforeFailedSeal.treeIndex);
+    expect((await appClient.state.global()).keys.poolLiability).toBe(
+      2_000_000n,
     );
-    expect(afterFailedSeal.keys.poolLiability).toBe(2_000_000n);
     expect(await lastRoot(appClient)).toBe(sealedRoot);
 
     // A separate operator top-up covers the epoch box MBR without touching the

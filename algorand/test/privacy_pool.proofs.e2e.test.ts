@@ -300,9 +300,10 @@ describe('proof-backed pool flows', () => {
       await submitDeposit(depositA1Proof, DEPOSIT_A)
       await submitDeposit(depositA2Proof, DEPOSIT_B)
 
-      const state = await appClient.state.global()
-      expect(state.keys.treeIndex).toBe(2n)
-      expect(state.keys.poolLiability).toBe(DEPOSIT_A + DEPOSIT_B)
+      expect((await appClient.state.keys.utxoState()).treeIndex).toBe(2n)
+      expect((await appClient.state.global()).keys.poolLiability).toBe(
+        DEPOSIT_A + DEPOSIT_B,
+      )
       expect(await lastRoot(appClient)).not.toBe(emptyRoot)
 
       // The off-chain tree the spend proves against must match the on-chain one
@@ -325,7 +326,11 @@ describe('proof-backed pool flows', () => {
             staticFee: 0n,
             // The pool requires the TEE to attest to the proof's public inputs
             note: teeAttestation(verifierTxn.txn.note),
-            args: { zkVerifierTxn: verifierTxn, utxoOwnerChainAddressTxn: ownerAuth, rootEpochs: epochs },
+            args: {
+              zkVerifierTxn: verifierTxn,
+              utxoOwnerChainAddressTxn: ownerAuth,
+              rootEpochs: epochs,
+            },
           }),
         )
         .addPayment({
@@ -337,9 +342,10 @@ describe('proof-backed pool flows', () => {
         })
         .execute(localnet.algod)
 
-      const state = await appClient.state.global()
-      expect(state.keys.treeIndex).toBe(4n)
-      expect(state.keys.poolLiability).toBe(SPEND_OUT_1 + SPEND_OUT_2)
+      expect((await appClient.state.keys.utxoState()).treeIndex).toBe(4n)
+      expect((await appClient.state.global()).keys.poolLiability).toBe(
+        SPEND_OUT_1 + SPEND_OUT_2,
+      )
 
       const boxes = await appClient.state.box()
       const stored = boxes.maps.nullifiers.map((entry) => fieldToHex(BigInt(entry.key.toString())))
@@ -379,9 +385,8 @@ describe('proof-backed pool flows', () => {
         })
         .execute(localnet.algod)
 
-      const state = await appClient.state.global()
-      expect(state.keys.treeIndex).toBe(5n)
-      expect(state.keys.poolLiability).toBe(CHANGE)
+      expect((await appClient.state.keys.utxoState()).treeIndex).toBe(5n)
+      expect((await appClient.state.global()).keys.poolLiability).toBe(CHANGE)
 
       const recipientInfo = await localnet.algod.accountInformation(recipient.address.toString()).do()
       expect(recipientInfo.amount).toBe(WITHDRAW_AMOUNT)
@@ -406,7 +411,11 @@ describe('proof-backed pool flows', () => {
               staticFee: 0n,
               // The pool requires the TEE to attest to the proof's public inputs
               note: teeAttestation(notAVerifier.txn.note),
-              args: { zkVerifierTxn: notAVerifier, utxoOwnerChainAddressTxn: ownerAuth, rootEpochs: epochs },
+              args: {
+                zkVerifierTxn: notAVerifier,
+                utxoOwnerChainAddressTxn: ownerAuth,
+                rootEpochs: epochs,
+              },
             }),
           )
           .addPayment({
@@ -437,7 +446,11 @@ describe('proof-backed pool flows', () => {
               staticFee: 0n,
               // The pool requires the TEE to attest to the proof's public inputs
               note: teeAttestation(verifierTxn.txn.note),
-              args: { zkVerifierTxn: verifierTxn, utxoOwnerChainAddressTxn: ownerAuth, rootEpochs: epochs },
+              args: {
+              zkVerifierTxn: verifierTxn,
+              utxoOwnerChainAddressTxn: ownerAuth,
+              rootEpochs: epochs,
+            },
             }),
           )
           .addPayment({
@@ -468,7 +481,11 @@ describe('proof-backed pool flows', () => {
               staticFee: 0n,
               // The pool requires the TEE to attest to the proof's public inputs
               note: teeAttestation(verifierTxn.txn.note),
-              args: { zkVerifierTxn: verifierTxn, utxoOwnerChainAddressTxn: ownerAuth, rootEpochs: epochs },
+              args: {
+              zkVerifierTxn: verifierTxn,
+              utxoOwnerChainAddressTxn: ownerAuth,
+              rootEpochs: epochs,
+            },
             }),
           )
           .addPayment({
@@ -666,8 +683,10 @@ describe.skipIf(!sgxToolchainAvailable())('TEE attestation over the sgx-app sock
         .execute(localnet.algod)
 
       const state = await attestedApp.state.global()
-      expect(state.keys.treeIndex).toBe(1n)
-      expect(state.keys.poolLiability).toBe(ATTESTED_DEPOSIT)
+      expect((await attestedApp.state.keys.utxoState()).treeIndex).toBe(1n)
+      expect((await attestedApp.state.global()).keys.poolLiability).toBe(
+        ATTESTED_DEPOSIT,
+      )
     },
     TEST_TIMEOUT,
   )

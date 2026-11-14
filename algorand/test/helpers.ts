@@ -228,8 +228,7 @@ export async function verifierNoteTxn(
 }
 
 export async function currentEpoch(appClient: PrivacyPoolClient): Promise<bigint> {
-  const state = await appClient.state.global()
-  return state.keys.epochId ?? 0n
+  return (await appClient.state.keys.utxoState()).epochId
 }
 
 export async function defaultEpochs(appClient: PrivacyPoolClient, count: number): Promise<bigint[]> {
@@ -478,5 +477,5 @@ export async function withdraw(
 }
 
 export async function lastRoot(appClient: PrivacyPoolClient): Promise<bigint> {
-  return appClient.state.keys.lastComputedRoot()
+  return (await appClient.state.keys.utxoState()).lastComputedRoot
 }

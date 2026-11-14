@@ -1,10 +1,14 @@
 import {
   Account,
   assert,
-  contract,
+  Box,
   BoxMap,
   bytes,
+  contract,
+  Contract,
+  FixedArray,
   Global,
+  GlobalState,
   gtxn,
   itxn,
   op,
@@ -12,8 +16,19 @@ import {
   Txn,
   uint64,
   BigUint,
+  Bytes,
 } from "@algorandfoundation/algorand-typescript";
-import { PoseidonBn254RotatingTree } from "./rotating_tree.algo";
+import {
+  addLeaf,
+  bootstrapTree,
+  EPOCHS_PER_BOX,
+  isValidRootForEpoch,
+  ROOT_CACHE_SIZE,
+  sealAndRotate,
+  TREE_DEPTH,
+  TreeKeys,
+  TreeState,
+} from "./rotating_tree.algo";
 import { Uint256 } from "@algorandfoundation/algorand-typescript/arc4";
 
 const BN254_MOD = BigUint(
@@ -48,9 +63,61 @@ const INPUT_COUNT: uint64 = 2;
  */
 const TEE_SIGNATURE_SIZE: uint64 = 64;
 
+const UTXO_TREE_STATE = "us";
+const UTXO_TREE_ROOT_CACHE = "uc";
+const UTXO_TREE_ZERO_HASHES = "uz";
+const UTXO_TREE_EPOCH_BOXES = "ue";
+
+/**
+ * The box keys of the note tree.
+ *
+ * A pool app has one note tree, so its keys are compiler constants rather than
+ * arguments: no call has to carry them, and every box access resolves to a fixed
+ * key. This is a function because puya only allows primitives as module-level
+ * compile-time constants; a second tree later gets its own function and its own
+ * methods.
+ */
+function utxoTree(): TreeKeys {
+  return {
+    state: UTXO_TREE_STATE,
+    rootCache: UTXO_TREE_ROOT_CACHE,
+    zeroHashes: UTXO_TREE_ZERO_HASHES,
+    epochBoxes: UTXO_TREE_EPOCH_BOXES,
+  };
+}
+
 @contract({ avmVersion: 13 })
-export class PrivacyPool extends PoseidonBn254RotatingTree {
+export class PrivacyPool extends Contract {
+  /**
+   * The note tree's boxes, declared for ARC-56 only.
+   *
+   * The tree functions in `rotating_tree.algo` build their own proxies from
+   * `utxoTree()`, so nothing reads or writes through these members. They are
+   * here so the compiler emits the tree's layout - box keys, value types and the
+   * epoch-box prefix - into ARC-56, which is what lets a client find and decode
+   * the tree instead of hardcoding its keys. Unused declarations cost no
+   * bytecode and no MBR: only boxes that are actually created cost storage.
+   */
+  utxoState = Box<TreeState>({ key: UTXO_TREE_STATE });
+
+  utxoRootCache = Box<FixedArray<Uint256, typeof ROOT_CACHE_SIZE>>({
+    key: UTXO_TREE_ROOT_CACHE,
+  });
+
+  utxoZeroHashes = Box<FixedArray<Uint256, typeof TREE_DEPTH>>({
+    key: UTXO_TREE_ZERO_HASHES,
+  });
+
+  utxoEpochBoxes = BoxMap<uint64, FixedArray<Uint256, typeof EPOCHS_PER_BOX>>({
+    keyPrefix: UTXO_TREE_EPOCH_BOXES,
+  });
+
   nullifiers = BoxMap<Uint256, bytes<0>>({ keyPrefix: "n" });
+
+  // Total value of notes that have been deposited but not yet spent or
+  // withdrawn. This is tracked separately from the app account balance so
+  // storage growth can never consume funds backing outstanding notes.
+  poolLiability = GlobalState<uint64>({ key: "pl" });
 
   // Accounts authorized to submit state-changing calls, fixed when the app is
   // bootstrapped. There is no way to add or remove one afterwards, so replacing a
@@ -117,7 +184,6 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
       Txn.sender === Global.creatorAddress,
       "must be bootstrapped by creator",
     );
-    assert(!this.zeroHashes.exists, "Merkle tree already initialized");
     assert(teeSenders.length > 0, "at least one tee sender is required");
     assert(zkVerifiers.length > 0, "at least one zk verifier is required");
 
@@ -129,7 +195,9 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
       this.zkVerifiers(zkVerifier).create();
     }
 
-    this.bootstrapTree();
+    // No notes exist yet, so nothing is reserved.
+    bootstrapTree(utxoTree(), 0);
+    this.poolLiability.value = 0;
   }
 
   private assertTeeSender() {
@@ -180,8 +248,11 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
       "TEE attestation does not carry the proof's public inputs",
     );
     assert(
-      op.extract(attestation, TEE_SIGNATURE_SIZE, txnFromZkVerifier.note.length) ===
-        txnFromZkVerifier.note,
+      op.extract(
+        attestation,
+        TEE_SIGNATURE_SIZE,
+        txnFromZkVerifier.note.length,
+      ) === txnFromZkVerifier.note,
       "TEE attestation covers different public inputs",
     );
   }
@@ -254,7 +325,7 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
    */
   sealEpoch() {
     this.assertTeeSender();
-    this.sealAndRotate();
+    sealAndRotate(utxoTree(), this.poolLiability.value);
   }
 
   /** Reduce tracked note value, rejecting inconsistent accounting. */
@@ -269,6 +340,7 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
     utxoRoots: Uint256[],
     rootEpochs: uint64[],
     inputCount: uint64,
+    treeKeys: TreeKeys,
   ) {
     assert(
       utxoRoots.length === inputCount,
@@ -281,7 +353,7 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
 
     for (let i: uint64 = 0; i < inputCount; i++) {
       assert(
-        this.isValidRootForEpoch(rootEpochs[i], utxoRoots[i]),
+        isValidRootForEpoch(treeKeys, rootEpochs[i], utxoRoots[i]),
         "Invalid UTXO root",
       );
     }
@@ -320,28 +392,23 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
     this.assertTeeAttestation(zkVerifierTxn);
 
     const note = zkVerifierTxn.note;
+    assert(note.length === SPEND_WORDS * WORD, "unexpected public input count");
     assert(
-      note.length === SPEND_WORDS * WORD,
-      "unexpected public input count",
+      rootEpochs.length === INPUT_COUNT,
+      "Epoch count must match input count",
     );
-    assert(rootEpochs.length === INPUT_COUNT, "Epoch count must match input count");
 
-    const utxoRoots = [
-      this.noteUint256(note, 0),
-      this.noteUint256(note, 1),
-    ];
-    const nullifiers = [
-      this.noteUint256(note, 2),
-      this.noteUint256(note, 3),
-    ];
-    const utxoLeaves = [
-      this.noteUint256(note, 4),
-      this.noteUint256(note, 5),
-    ];
+    const utxoRoots = [this.noteUint256(note, 0), this.noteUint256(note, 1)];
+    const nullifiers = [this.noteUint256(note, 2), this.noteUint256(note, 3)];
+    const utxoLeaves = [this.noteUint256(note, 4), this.noteUint256(note, 5)];
     const poolFee = this.noteUint64(note, 6);
 
-    this.assertOwnerChainAddress(utxoOwnerChainAddressTxn, this.noteWord(note, 7));
-    this.assertValidRoots(utxoRoots, rootEpochs, INPUT_COUNT);
+    this.assertOwnerChainAddress(
+      utxoOwnerChainAddressTxn,
+      this.noteWord(note, 7),
+    );
+    const treeKeys = utxoTree();
+    this.assertValidRoots(utxoRoots, rootEpochs, INPUT_COUNT, treeKeys);
 
     const preMBR = Global.currentApplicationAddress.minBalance;
 
@@ -354,7 +421,7 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
     this.reducePoolLiability(poolFee);
 
     for (const utxoLeaf of utxoLeaves) {
-      this.addLeaf(utxoLeaf);
+      addLeaf(treeKeys, utxoLeaf, this.poolLiability.value);
     }
 
     const postMBR = Global.currentApplicationAddress.minBalance;
@@ -402,7 +469,7 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
     );
 
     this.poolLiability.value += payment.amount;
-    this.addLeaf(utxoLeaf);
+    addLeaf(utxoTree(), utxoLeaf, this.poolLiability.value);
   }
 
   /**
@@ -435,16 +502,13 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
       note.length === WITHDRAW_WORDS * WORD,
       "unexpected public input count",
     );
-    assert(rootEpochs.length === INPUT_COUNT, "Epoch count must match input count");
+    assert(
+      rootEpochs.length === INPUT_COUNT,
+      "Epoch count must match input count",
+    );
 
-    const utxoRoots = [
-      this.noteUint256(note, 0),
-      this.noteUint256(note, 1),
-    ];
-    const nullifiers = [
-      this.noteUint256(note, 2),
-      this.noteUint256(note, 3),
-    ];
+    const utxoRoots = [this.noteUint256(note, 0), this.noteUint256(note, 1)];
+    const nullifiers = [this.noteUint256(note, 2), this.noteUint256(note, 3)];
     const utxoLeaf = this.noteUint256(note, 4);
     const recipientBytes = op
       .itob(this.noteUint64(note, 5))
@@ -464,7 +528,8 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
       utxoOwnerChainAddressTxn,
       this.noteWord(note, 11),
     );
-    this.assertValidRoots(utxoRoots, rootEpochs, INPUT_COUNT);
+    const treeKeys = utxoTree();
+    this.assertValidRoots(utxoRoots, rootEpochs, INPUT_COUNT, treeKeys);
 
     const preMBR = Global.currentApplicationAddress.minBalance;
 
@@ -478,7 +543,7 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
     this.reducePoolLiability(poolFee);
     this.reducePoolLiability(withdrawAmount);
 
-    this.addLeaf(utxoLeaf);
+    addLeaf(treeKeys, utxoLeaf, this.poolLiability.value);
 
     const postMBR = Global.currentApplicationAddress.minBalance;
 
