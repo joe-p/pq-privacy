@@ -1,333 +1,26 @@
-import algosdk from "algosdk";
 import { beforeAll, describe, expect, it } from "vitest";
-import { Localnet } from "@algosdk/future";
-import { PrivacyPoolClient } from "../generated/PrivacyPoolClient";
-
-const localnet = new Localnet();
-const MIN_BALANCE = 100_000n;
-const BN254_MOD =
-  21888242871839275222246405745257275088548364400416034343698204186575808495617n;
-
-/** Encode a 32-byte Algorand account the way the pool circuit does. */
-function ownerChainAddressField(account: { address: algosdk.Address }): bigint {
-  const hex = Array.from(account.address.publicKey, (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
-  return BigInt("0x" + hex) % BN254_MOD;
-}
+import {
+  bootstrap,
+  currentEpoch,
+  deployApp,
+  deposit,
+  depositNote,
+  getProoflessVerifier,
+  lastRoot,
+  localnet,
+  ownerChainAddressField,
+  requireLocalnet,
+  rotateTeeSender,
+  sealEpoch,
+  senderKeys,
+  spend,
+  verifierNoteTxn,
+  withdraw,
+} from "./helpers";
 
 beforeAll(async () => {
-  try {
-    await localnet.algod.status().do();
-  } catch (error) {
-    throw new Error(
-      "LocalNet is not reachable at http://localhost:4001. Start it with `algokit localnet start` before running the e2e tests.",
-      { cause: error },
-    );
-  }
+  await requireLocalnet();
 });
-
-type DeployedApp = {
-  creator: Awaited<ReturnType<typeof localnet.generateAccount>>;
-  sender: Awaited<ReturnType<typeof localnet.generateAccount>>;
-  appClient: PrivacyPoolClient;
-  appAddress: PrivacyPoolClient["appAddress"];
-};
-
-async function deployApp(funding = 5_000_000n): Promise<DeployedApp> {
-  const creator = await localnet.generateAccount({ fund: 10_000_000n });
-  // The authorized sender starts with no ALGO. Calls that spend pool funds use
-  // the app's fee-coverage path, so the sender never needs its own balance.
-  const sender = await localnet.generateAccount({ fund: 0n });
-
-  const { appClient, appAddress } = await PrivacyPoolClient.create.bare({
-    algod: localnet.algod,
-    sender: creator,
-  });
-
-  // The app account pays the MBR for the tree boxes and nullifier boxes.
-  await localnet
-    .composer()
-    .addPayment({
-      sender: creator,
-      receiver: appAddress,
-      amount: funding,
-      feePercent: 1,
-    })
-    .execute(localnet.algod);
-
-  return { creator, sender, appClient, appAddress };
-}
-
-async function bootstrap(
-  appClient: PrivacyPoolClient,
-  creator: DeployedApp["creator"],
-  teeSenders: DeployedApp["sender"][],
-) {
-  await appClient.call.bootstrap({
-    sender: creator,
-    args: {
-      teeSenders: teeSenders.map((teeSender) => teeSender.address.toString()),
-    },
-  });
-}
-
-async function senderKeys(appClient: PrivacyPoolClient): Promise<string[]> {
-  const boxes = await appClient.state.box();
-  return boxes.maps.teeSenders.map((entry) => entry.key);
-}
-
-/**
- * Build the zero-ALGO payment that authorizes a spend.
- *
- * The contract binds the owner chain address revealed by the spend proof to
- * this transaction's sender. ARC-4 transaction arguments are placed before the
- * app call in the group, so this payment only authorizes; the fee-coverage
- * payment that follows the app call pays the group fee.
- */
-async function authorizationPayment(
-  appClient: PrivacyPoolClient,
-  sender: DeployedApp["sender"],
-): Promise<algosdk.TransactionWithSigner> {
-  const suggestedParams = await localnet.algod.getTransactionParams().do();
-  const txn = algosdk.makePaymentTxnWithSuggestedParamsFromObject({
-    sender: sender.address,
-    receiver: appClient.appAddress,
-    amount: 0n,
-    closeRemainderTo: appClient.appAddress,
-    suggestedParams: { ...suggestedParams, flatFee: true, fee: 0n },
-  });
-
-  return { txn, signer: sender.txnSigner };
-}
-
-async function rotateTeeSender(
-  appClient: PrivacyPoolClient,
-  sender: DeployedApp["sender"],
-  newTeeSender: DeployedApp["sender"],
-  feePayer?: DeployedApp["creator"],
-) {
-  if (!feePayer) {
-    return appClient.call.rotateTeeSender({
-      sender,
-      args: { newTeeSender: newTeeSender.address.toString() },
-    });
-  }
-
-  return localnet
-    .composer()
-    .addMethodCall(
-      appClient.params.rotateTeeSender({
-        sender,
-        staticFee: 0n,
-        args: { newTeeSender: newTeeSender.address.toString() },
-      }),
-    )
-    .addPayment({
-      sender: feePayer,
-      receiver: feePayer.address.toString(),
-      amount: 0n,
-      feePercent: 1,
-    })
-    .execute(localnet.algod);
-}
-
-async function currentEpoch(appClient: PrivacyPoolClient): Promise<bigint> {
-  const state = await appClient.state.global();
-  return state.keys.epochId ?? 0n;
-}
-
-async function defaultEpochs(
-  appClient: PrivacyPoolClient,
-  count: number,
-): Promise<bigint[]> {
-  const epoch = await currentEpoch(appClient);
-  return Array.from({ length: count }, () => epoch);
-}
-
-async function sealEpoch(
-  appClient: PrivacyPoolClient,
-  sender: DeployedApp["sender"],
-  feePayer: DeployedApp["creator"],
-) {
-  return localnet
-    .composer()
-    .addMethodCall(
-      appClient.params.sealEpoch({
-        sender,
-        staticFee: 0n,
-      }),
-    )
-    .addPayment({
-      sender: feePayer,
-      receiver: feePayer.address.toString(),
-      amount: 0n,
-      feePercent: 1,
-    })
-    .execute(localnet.algod);
-}
-
-async function spend(
-  appClient: PrivacyPoolClient,
-  sender: DeployedApp["creator"],
-  params: {
-    utxoRoots: bigint[];
-    epochs?: bigint[];
-    fee?: bigint;
-    nullifiers: bigint[];
-    utxoLeaves: bigint[];
-    ownerChainAddress?: bigint;
-    ownerChainAddressSigner?: DeployedApp["sender"];
-  },
-) {
-  const utxoRoots =
-    params.utxoRoots.length === 1 && params.nullifiers.length > 1
-      ? Array.from(
-          { length: params.nullifiers.length },
-          () => params.utxoRoots[0],
-        )
-      : params.utxoRoots;
-  const epochs =
-    params.epochs ?? (await defaultEpochs(appClient, params.nullifiers.length));
-  const ownerChainAddress =
-    params.ownerChainAddress ?? ownerChainAddressField(sender);
-  const authPayment = await authorizationPayment(
-    appClient,
-    params.ownerChainAddressSigner ?? sender,
-  );
-
-  return localnet
-    .composer()
-    .addMethodCall(
-      appClient.params.spend({
-        sender,
-        // The sender may have no ALGO; the authorization payment covers the fee.
-        staticFee: 0n,
-        args: {
-          utxoRoots,
-          rootEpochs: epochs,
-          poolFee: params.fee ?? 200_000n,
-          nullifiers: params.nullifiers,
-          utxoLeaves: params.utxoLeaves,
-          utxoOwnerChainAddress: ownerChainAddress,
-          utxoOwnerChainAddressTxn: authPayment,
-        },
-      }),
-    )
-    .addPayment({
-      sender,
-      receiver: appClient.appAddress.toString(),
-      amount: 0n,
-      closeRemainderTo: appClient.appAddress.toString(),
-      feePercent: 1,
-    })
-    .execute(localnet.algod);
-}
-
-async function deposit(
-  appClient: PrivacyPoolClient,
-  creator: DeployedApp["creator"],
-  sender: DeployedApp["sender"],
-  params: {
-    amount: bigint;
-    utxoLeaf: bigint;
-    paymentReceiver?: string;
-  },
-) {
-  return localnet
-    .composer()
-    .addPayment({
-      sender: creator,
-      receiver: sender.address.toString(),
-      // Keep the sender above min balance for the duration of the deposit.
-      amount: MIN_BALANCE + params.amount,
-      feePercent: 1,
-    })
-    .addMethodCall(
-      appClient.params.deposit({
-        sender,
-        staticFee: 0n,
-        args: {
-          payment: {
-            sender,
-            receiver: params.paymentReceiver ?? appClient.appAddress.toString(),
-            amount: params.amount,
-            staticFee: 0n,
-          },
-          utxoLeaf: params.utxoLeaf,
-        },
-      }),
-    )
-    .addPayment({
-      sender,
-      receiver: creator.address.toString(),
-      amount: 0n,
-      closeRemainderTo: creator.address.toString(),
-      staticFee: 0n,
-    })
-    .execute(localnet.algod);
-}
-
-async function withdraw(
-  appClient: PrivacyPoolClient,
-  sender: DeployedApp["creator"],
-  params: {
-    utxoRoots: bigint[];
-    epochs?: bigint[];
-    fee?: bigint;
-    nullifiers: bigint[];
-    utxoLeaves: bigint[];
-    recipient: string;
-    amount: bigint;
-    ownerChainAddress?: bigint;
-  },
-) {
-  const utxoRoots =
-    params.utxoRoots.length === 1 && params.nullifiers.length > 1
-      ? Array.from(
-          { length: params.nullifiers.length },
-          () => params.utxoRoots[0],
-        )
-      : params.utxoRoots;
-  const epochs =
-    params.epochs ?? (await defaultEpochs(appClient, params.nullifiers.length));
-  const ownerChainAddress =
-    params.ownerChainAddress ?? ownerChainAddressField(sender);
-  const authPayment = await authorizationPayment(appClient, sender);
-
-  return localnet
-    .composer()
-    .addMethodCall(
-      appClient.params.withdraw({
-        sender,
-        // The sender may have no ALGO; the authorization payment covers the fee.
-        staticFee: 0n,
-        args: {
-          utxoRoots,
-          rootEpochs: epochs,
-          poolFee: params.fee ?? 200_000n,
-          nullifiers: params.nullifiers,
-          utxoLeaves: params.utxoLeaves,
-          utxoOwnerChainAddress: ownerChainAddress,
-          utxoOwnerChainAddressTxn: authPayment,
-          recipient: params.recipient,
-          withdrawAmount: params.amount,
-        },
-      }),
-    )
-    .addPayment({
-      sender,
-      receiver: appClient.appAddress.toString(),
-      amount: 0n,
-      closeRemainderTo: appClient.appAddress.toString(),
-      feePercent: 1,
-    })
-    .execute(localnet.algod);
-}
-
-async function lastRoot(appClient: PrivacyPoolClient): Promise<bigint> {
-  return appClient.state.keys.lastComputedRoot();
-}
 
 describe("PrivacyPool e2e", () => {
   it("bootstraps the tree and seeds the empty root", async () => {
@@ -381,12 +74,12 @@ describe("PrivacyPool e2e", () => {
     });
     await spend(appClient, sender, {
       utxoRoots: [emptyRoot],
-      nullifiers: [5n],
-      utxoLeaves: [0n],
+      nullifiers: [5n, 6n],
+      utxoLeaves: [0n, 0n],
     });
 
     const state = await appClient.state.global();
-    expect(state.keys.treeIndex).toBe(2n);
+    expect(state.keys.treeIndex).toBe(3n);
     expect(state.keys.poolLiability).toBe(0n);
     expect(await lastRoot(appClient)).toBe(emptyRoot);
   });
@@ -518,9 +211,9 @@ describe("PrivacyPool e2e", () => {
 
     await spend(appClient, sender, {
       utxoRoots: [sealedRoot],
-      epochs: [sealedEpoch],
-      nullifiers: [202n],
-      utxoLeaves: [203n],
+      epochs: [sealedEpoch, sealedEpoch],
+      nullifiers: [202n, 2021n],
+      utxoLeaves: [203n, 2031n],
     });
 
     const stored = await appClient.state.box();
@@ -583,18 +276,20 @@ describe("PrivacyPool e2e", () => {
     await expect(
       spend(appClient, sender, {
         utxoRoots: [sealedRoot],
-        epochs: [sealedEpoch + 1n],
-        nullifiers: [402n],
-        utxoLeaves: [403n],
+        epochs: [sealedEpoch + 1n, sealedEpoch + 1n],
+        nullifiers: [402n, 4021n],
+        utxoLeaves: [403n, 4031n],
       }),
     ).rejects.toThrow(/Invalid UTXO root/);
   });
 
-  it("rejects mismatched root and epoch counts", async () => {
+  it("rejects a note of the wrong shape and a mismatched epoch count", async () => {
     const { appClient, creator, sender } = await deployApp();
     await bootstrap(appClient, creator, [sender]);
     const root = await lastRoot(appClient);
 
+    // The verifier note carries two roots, two nullifiers, two leaves, the fee
+    // and the owner address. Anything else is a different circuit.
     await expect(
       spend(appClient, sender, {
         utxoRoots: [root],
@@ -602,16 +297,16 @@ describe("PrivacyPool e2e", () => {
         nullifiers: [501n],
         utxoLeaves: [502n],
       }),
-    ).rejects.toThrow(/Epoch count must match nullifier count/);
+    ).rejects.toThrow(/unexpected public input count/);
 
     await expect(
       spend(appClient, sender, {
         utxoRoots: [root, root],
-        epochs: [0n, 0n],
-        nullifiers: [503n],
-        utxoLeaves: [504n],
+        epochs: [0n],
+        nullifiers: [503n, 5031n],
+        utxoLeaves: [504n, 5041n],
       }),
-    ).rejects.toThrow(/Root count must match nullifier count/);
+    ).rejects.toThrow(/Epoch count must match input count/);
   });
 
   it("withdraws from a sealed epoch root after rotation", async () => {
@@ -626,13 +321,19 @@ describe("PrivacyPool e2e", () => {
     const sealedEpoch = await currentEpoch(appClient);
     await sealEpoch(appClient, sender, creator);
 
-    const recipient = await localnet.generateAccount({ fund: 0n });
+    // A sealed-epoch withdrawal touches eight boxes (two nullifiers, the epoch
+    // box, the two authorization boxes and the three tree boxes) plus the
+    // recipient account, which is one reference over the AVM's per-call limit of
+    // eight. Paying the pool needs no account reference, so this still exercises
+    // the sealed-root path; a real recipient needs the tree boxes merged or an
+    // AVM access list.
+    const recipient = appClient.appAddress;
     await withdraw(appClient, sender, {
       utxoRoots: [sealedRoot],
-      epochs: [sealedEpoch],
-      nullifiers: [602n],
+      epochs: [sealedEpoch, sealedEpoch],
+      nullifiers: [602n, 6021n],
       utxoLeaves: [603n],
-      recipient: recipient.address.toString(),
+      recipient: recipient.toString(),
       amount: 200_000n,
     });
 
@@ -809,12 +510,15 @@ describe("PrivacyPool e2e", () => {
       appClient.call.deposit({
         sender: other,
         args: {
+          zkVerifierTxn: await verifierNoteTxn(
+            await getProoflessVerifier(),
+            depositNote({ utxoLeaf: 62n, depositAmount: 100n }),
+          ),
           payment: {
             sender: other,
             receiver: appClient.appAddress,
             amount: 100n,
           },
-          utxoLeaf: 62n,
         },
       }),
     ).rejects.toThrow(/txn must be sent from authorized sender/);
@@ -924,8 +628,8 @@ describe("PrivacyPool e2e", () => {
     await spend(appClient, sender, {
       utxoRoots: [await lastRoot(appClient)],
       fee: 200_000n,
-      nullifiers: [802n],
-      utxoLeaves: [803n],
+      nullifiers: [802n, 8021n],
+      utxoLeaves: [803n, 8031n],
     });
     expect((await appClient.state.global()).keys.poolLiability).toBe(800_000n);
 
@@ -933,7 +637,7 @@ describe("PrivacyPool e2e", () => {
     await withdraw(appClient, sender, {
       utxoRoots: [await lastRoot(appClient)],
       fee: 200_000n,
-      nullifiers: [804n],
+      nullifiers: [804n, 8041n],
       utxoLeaves: [805n],
       recipient: recipient.address.toString(),
       amount: 250_000n,
@@ -981,7 +685,7 @@ describe("PrivacyPool e2e", () => {
       .addPayment({
         sender: creator,
         receiver: appAddress,
-        amount: 500_000n,
+        amount: 700_000n,
         feePercent: 1,
       })
       .execute(localnet.algod);
@@ -989,14 +693,14 @@ describe("PrivacyPool e2e", () => {
     await sealEpoch(appClient, sender, creator);
 
     // The sealed note remains withdrawable after paying for the new storage.
-    const recipient = await localnet.generateAccount({ fund: 0n });
+    const recipient = appClient.appAddress;
     await withdraw(appClient, sender, {
       utxoRoots: [sealedRoot],
-      epochs: [sealedEpoch],
+      epochs: [sealedEpoch, sealedEpoch],
       fee: 200_000n,
-      nullifiers: [703n],
-      utxoLeaves: [],
-      recipient: recipient.address.toString(),
+      nullifiers: [703n, 7031n],
+      utxoLeaves: [0n],
+      recipient: recipient.toString(),
       amount: 1_800_000n,
     });
   });

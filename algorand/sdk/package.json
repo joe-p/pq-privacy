@@ -25,6 +25,8 @@
     "check-types": "tsc --noEmit",
     "gen:artifacts": "tsx scripts/generate-artifacts.ts",
     "check:artifacts": "tsx scripts/generate-artifacts.ts --check",
+    "gen:poseidon2-params": "tsx scripts/generate-poseidon2-params.ts",
+    "check:poseidon2-params": "tsx scripts/generate-poseidon2-params.ts --check",
     "test": "vitest run test/unit",
     "test:localnet": "vitest run test/localnet",
     "prove": "tsx bin/prove.ts",

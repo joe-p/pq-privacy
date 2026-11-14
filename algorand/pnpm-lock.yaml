@@ -206,6 +206,9 @@ importers:
       '@algosdk/future':
         specifier: 0.14.0
         version: 0.14.0(algosdk@3.9.0)
+      algorand-ultrahonk-sdk:
+        specifier: workspace:*
+        version: link:sdk
       algosdk:
         specifier: ^3.9.0
         version: 3.9.0
@@ -216,9 +219,15 @@ importers:
       '@algosdk/typed-client-generator':
         specifier: 0.5.0
         version: 0.5.0(algosdk@3.9.0)
+      '@aztec-foundation/bb.js':
+        specifier: 6.0.0
+        version: 6.0.0
       '@types/node':
         specifier: ^26.6.6
         version: 26.6.6
+      algorand-ultrahonk:
+        specifier: workspace:*
+        version: link:algorand-ultrahonk
       eslint:
         specifier: ^10.14.0
         version: 10.14.0

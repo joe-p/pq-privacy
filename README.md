@@ -656,23 +656,52 @@ implementation when building a real tree/witness service.
 The Algorand contract in `algorand/contracts/privacy_pool.algo.ts` exposes:
 
 ```text
-bootstrap(teeSenders)
+bootstrap(teeSenders, zkVerifiers)
 rotateTeeSender(newTeeSender)
-deposit(payment, utxoLeaf)
+deposit(zkVerifierTxn, payment)
 sealEpoch()
-spend(utxoRoots, rootEpochs, poolFee, nullifiers, utxoLeaves, utxoOwnerChainAddress, utxoOwnerChainAddressTxn)
-withdraw(utxoRoots, rootEpochs, poolFee, nullifiers, utxoLeaves, utxoOwnerChainAddress, utxoOwnerChainAddressTxn, recipient, withdrawAmount)
+spend(zkVerifierTxn, utxoOwnerChainAddressTxn, rootEpochs)
+withdraw(zkVerifierTxn, utxoOwnerChainAddressTxn, rootEpochs, recipient)
 ```
 
 The authorized TEE senders are stored separately from the app creator and are
-supplied as an argument to `bootstrap(teeSenders)`. They can be any accounts, not
+supplied as an argument to `bootstrap`. They can be any accounts, not
 necessarily the creator. The current sender can rotate itself with
 `rotateTeeSender` without recreating the app or changing ownership. All other
-state-changing methods require the current sender. The contract does not verify
-zk proofs on-chain; the sender (the verifier/relayer account) validates the
-proof first and then submits only the verified public inputs.
+state-changing methods require the current sender.
 
-- `deposit` reads the deposit amount from the grouped payment, checks that the payment goes to the app, then appends the deposit commitment to the tree.
+### Proofs are checked on chain
+
+Every circuit has its own UltraHonk verification key, so every circuit has its
+own `HonkVerifier` logic sig address. `bootstrap` therefore takes a set of
+verifier addresses, and each pool method requires a grouped transaction whose
+sender is one of them. Before the app call runs, the verifier's logic sig has
+already checked the proof in the same group, so the app call can only succeed
+when a proof really was verified.
+
+### The public inputs come from the verifier's note
+
+The verifier's transaction carries the proof's public inputs in its note, and
+the contract reads the pool inputs straight out of it. No root, nullifier, leaf,
+fee, owner address or amount is passed as an app argument, so a relayer cannot
+submit values the proof never authorised. The pinned layout is what tells the
+circuits apart: a note of the wrong length means the wrong circuit.
+
+| method | public-input words (in order) |
+| --- | --- |
+| `deposit` | output leaf, deposit amount |
+| `spend` | 2 roots, 2 nullifiers, 2 output commitments, fee, owner chain address |
+| `withdraw` | 2 roots, 2 nullifiers, change commitment, recipient (4 big-endian u64 limbs), withdrawal amount, fee, owner chain address |
+
+Amounts arrive as 32-byte field words, so the contract checks that the top 24
+bytes are zero before reading them as `uint64`; its fee and amount arithmetic is
+therefore provably 64-bit. `withdraw` also rebuilds the recipient's address from
+its four limbs and asserts it matches the `recipient` argument, which keeps the
+payout destination visible in the call.
+
+- `deposit` reads the deposit amount from the grouped payment, checks that the
+  payment goes to the app and that it matches the proof's public input, then
+  appends the deposit commitment to the tree.
 - `sealEpoch` seals the current tree as an epoch and starts a fresh tree. It is
   normally triggered automatically when the tree fills, but the current sender
   can also seal a partial epoch.
@@ -680,25 +709,30 @@ proof first and then submits only the verified public inputs.
   nullifiers, and appends output commitments. Because each input carries its own
   root, a single spend can combine notes from different epochs.
 - `withdraw` validates one authenticated root and epoch per input, records
-  nullifiers, appends change commitments, checks that the app retains its box
-  minimum balance, and pays `withdrawAmount` to `recipient` with an inner
+  nullifiers, appends the change commitment, checks that the app retains its box
+  minimum balance, and pays the withdrawal amount to `recipient` with an inner
   payment.
 - `spend` and `withdraw` use the public fee to cover nullifier box MBR, then pass
   any excess to the existing grouped fee-coverage helper. A sender with no ALGO
   can therefore submit these calls when the next transaction in the group is a
   zero-amount payment back to the app.
-- `spend` and `withdraw` take `utxoOwnerChainAddress`, the address the proof
-  reveals from the input notes, and `utxoOwnerChainAddressTxn`, a grouped
-  transaction whose sender must be that address. The contract reduces the
-  sender's 32-byte address modulo the BN254 modulus and compares, so the address
-  binding is enforced on-chain and not only by the verifier. A zero
-  `utxoOwnerChainAddress` skips the check and leaves the note protected by the
-  proof alone; any transaction may be passed as `utxoOwnerChainAddressTxn` in
-  that case.
+- `spend` and `withdraw` take `utxoOwnerChainAddressTxn`, a grouped transaction
+  whose sender must be the owner chain address the proof reveals. The contract
+  reduces that sender's 32-byte address modulo the BN254 modulus and compares it
+  to the revealed value, so the address binding is enforced on-chain and not only
+  by the verifier. A zero owner chain address skips the check and leaves the note
+  protected by the proof alone; any transaction may be passed in that case.
 
 Roots from the current epoch are checked against the recent-root cache. Roots
 from older epochs are checked against the final root stored in that epoch's box,
 so rotating the tree never makes unspent notes unspendable.
+
+A sealed-epoch withdrawal touches eight boxes (two nullifiers, the epoch box, the
+two authorization boxes and the three tree boxes), which with the recipient
+account is one reference over the AVM's limit of eight per app call. Paying a
+distinct recipient from a sealed epoch therefore needs either the zero-hash and
+subtree boxes merged or an AVM access list; the contract tests pay the pool
+itself in that case.
 
 ## Notes
 
@@ -716,8 +750,19 @@ The Algorand contract lives in `algorand/contracts/`. Its end-to-end tests compi
 the contract to ARC-56, deploy it to AlgoKit LocalNet, and exercise bootstrap,
 deposit, spend, withdrawal, nullifier, root, sender rotation, balance, and fee
 checks through [`@algosdk/future`](https://github.com/algorandfoundation/algosdk-future-ts).
-Tests create the app with a zero-ALGO sender and use the app-paid grouped fee
-path for spends and withdrawals.
+
+There are two suites:
+
+- `test/privacy_pool.e2e.test.ts` exercises the contract's logic directly. Its
+  calls carry hand-built public-input notes from a plain account that the test
+  allowlists as a verifier, so it is fast and needs no proving. It covers the
+  bootstrap, tree, epoch, nullifier, liability, balance and fee rules.
+- `test/privacy_pool.proofs.e2e.test.ts` is the proof-backed end-to-end run. It
+  proves the deposit, spend and withdrawal circuits with the SDK, submits each
+  proof's real `HonkVerifier` group in the same Algorand group as the app call,
+  and checks that the pool state and public balances match. It also asserts that
+  an unlisted verifier, another circuit's note, a replayed nullifier and a
+  substituted recipient are all rejected on chain.
 
 Start LocalNet once:
 
@@ -725,19 +770,27 @@ Start LocalNet once:
 algokit localnet start
 ```
 
-Then run the tests:
+Then run the suites:
 
 ```sh
 cd algorand
 pnpm install
-pnpm test:e2e
+pnpm test:e2e     # contract logic, no proving
+pnpm test:proofs  # proof-backed deposit -> spend -> withdrawal
+pnpm test:all     # both
 ```
 
-The test suite compiles the contract and regenerates the typed ARC-56 client
-before running, so no separate build step is required. The generated
+The suites compile the contract and regenerate the typed ARC-56 client before
+running, so no separate build step is required. The generated
 `generated/PrivacyPoolClient.ts` client is built with the
 [`@algosdk/typed-client-generator`](https://github.com/algorandfoundation/algosdk-future-ts/tree/main/packages/generator)
 (`algosdk-future`) CLI.
+
+Compiling the contract needs the `puya` binary that `puya-ts` calls. `puya-ts`
+downloads it on first use; if that download is interrupted it leaves a truncated
+binary in `node_modules/.../puya-ts/.puya/<version>/puya`, which fails with
+`Unexpected output from puya --version`. Re-extract the release tarball into that
+directory to repair it.
 
 To only produce the ARC-56 artifact:
 

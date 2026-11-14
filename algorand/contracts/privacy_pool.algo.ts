@@ -7,6 +7,7 @@ import {
   Global,
   gtxn,
   itxn,
+  op,
   TransactionType,
   Txn,
   uint64,
@@ -19,6 +20,24 @@ const BN254_MOD = BigUint(
   "0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001",
 );
 
+/** 32 bytes: the width of one public input word */
+const WORD: uint64 = 32;
+
+/**
+ * The number of public-input words each pool circuit commits to.
+ *
+ * The contract pins these because it reads the proof's public inputs straight
+ * out of the verifier transaction's note: the word count is what tells a
+ * deposit note from a spend note, and an unexpected count means the group is
+ * pairing the wrong circuit with this method.
+ */
+const DEPOSIT_WORDS: uint64 = 2;
+const SPEND_WORDS: uint64 = 8;
+const WITHDRAW_WORDS: uint64 = 12;
+
+/** Both pool circuits spend exactly two input notes */
+const INPUT_COUNT: uint64 = 2;
+
 @contract({ avmVersion: 13 })
 export class PrivacyPool extends PoseidonBn254RotatingTree {
   nullifiers = BoxMap<Uint256, bytes<0>>({ keyPrefix: "n" });
@@ -26,6 +45,11 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
   // Accounts authorized to submit state-changing calls. It is supplied at bootstrap
   // time and can be rotated by the current sender without changing ownership.
   teeSenders = BoxMap<Account, bytes<0>>({ keyPrefix: "s" });
+
+  // The HonkVerifier logic sig addresses allowed to verify a proof in the same
+  // group. Each circuit has its own verifier key, and therefore its own logic
+  // sig address, so the pool authorizes a set of them at bootstrap time.
+  zkVerifiers = BoxMap<Account, bytes<0>>({ keyPrefix: "v" });
 
   private maybeCoverFee(coverageAmount: uint64) {
     // Don't do anything if...
@@ -75,15 +99,21 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
     }
   }
 
-  bootstrap(teeSenders: Account[]) {
+  bootstrap(teeSenders: Account[], zkVerifiers: Account[]) {
     assert(
       Txn.sender === Global.creatorAddress,
       "must be bootstrapped by creator",
     );
     assert(!this.zeroHashes.exists, "Merkle tree already initialized");
+    assert(teeSenders.length > 0, "at least one tee sender is required");
+    assert(zkVerifiers.length > 0, "at least one zk verifier is required");
 
     for (const teeSender of teeSenders) {
       this.teeSenders(teeSender).create();
+    }
+
+    for (const zkVerifier of zkVerifiers) {
+      this.zkVerifiers(zkVerifier).create();
     }
 
     this.bootstrapTree();
@@ -97,14 +127,58 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
   }
 
   /**
+   * Assert the grouped verifier transaction was sent by an authorized verifier
+   * logic sig.
+   *
+   * The verifier's transaction carries the proof's public inputs in its note, so
+   * its sender is what proves a proof was checked in this group. The contract
+   * then reads the pool inputs from that note instead of trusting a separate
+   * argument list, which is what stops a relayer from substituting values the
+   * proof never authorized.
+   */
+  private assertZkVerifier(txnFromZkVerifier: gtxn.Transaction) {
+    assert(
+      this.zkVerifiers(txnFromZkVerifier.sender).exists,
+      "verifier txn must be sent from an authorized verifier",
+    );
+  }
+
+  /** The 32-byte public-input word at `index` of a verifier note */
+  private noteWord(note: bytes, index: uint64): bytes {
+    return op.extract(note, index * WORD, WORD);
+  }
+
+  /** A field-element public input */
+  private noteUint256(note: bytes, index: uint64): Uint256 {
+    const word = this.noteWord(note, index);
+    return new Uint256(word.toFixed<typeof WORD>({ length: WORD }));
+  }
+
+  /**
+   * A `uint64` public input.
+   *
+   * Public inputs are field elements, so a `uint64` arrives as a 32-byte word
+   * with the high 24 bytes zero. Those bytes are checked rather than truncated:
+   * the contract's fee and amount arithmetic must be provably 64-bit even if an
+   * authorized verifier were faulty.
+   */
+  private noteUint64(note: bytes, index: uint64): uint64 {
+    const word = this.noteWord(note, index);
+    assert(
+      op.extract(word, 0, 24) === op.bzero(24),
+      "public input does not fit in a uint64",
+    );
+    return op.btoi(op.extract(word, 24, 8));
+  }
+
+  /**
    * Assert the owner chain address revealed by the spend proof matches the
    * sender of the grouped authorization transaction.
    *
-   * `utxoOwnerChainAddress` is the value the circuit reveals when the input
-   * notes are spent. It is committed into every input note at creation time, so
-   * it cannot be substituted here: the off-chain verifier only accepts a proof
-   * whose public inputs match. The contract's job is to bind that revealed value
-   * to an Algorand account that actually signed for the spend.
+   * `ownerChainAddress` is the value the circuit reveals when the input notes
+   * are spent. It is committed into every input note at creation time, so it
+   * cannot be substituted: the contract reads it from the verifier's note and
+   * binds it to an Algorand account that actually signed for the spend.
    *
    * The zero address is a deliberate opt-out: a note created with a zero owner
    * chain address has no on-chain address binding, so the transaction sender
@@ -113,11 +187,9 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
    */
   private assertOwnerChainAddress(
     txnFromOwnerChainAddress: gtxn.Transaction,
-    utxoOwnerChainAddress: Uint256,
+    ownerChainAddressWord: bytes,
   ) {
-    this.assertTeeSender();
-
-    const ownerChainAddress = utxoOwnerChainAddress.asBigUint();
+    const ownerChainAddress = BigUint(ownerChainAddressWord);
 
     if (ownerChainAddress === BigUint(0)) {
       return;
@@ -183,37 +255,62 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
     }
   }
 
+  /** Reject a nullifier that is already recorded, then record it */
+  private recordNullifier(nullifier: Uint256): void {
+    assert(!this.nullifiers(nullifier).exists, "Nullifier already exists");
+    this.nullifiers(nullifier).create();
+  }
+
   /**
    * Spend input notes and append output notes.
    *
-   * Each input supplies the Merkle root it was proven against and the epoch
-   * that root belongs to. Inputs may come from different epochs, which lets a
+   * The proof's public inputs are read from `zkVerifierTxn`'s note, in the order
+   * the circuit declares them: two Merkle roots, two nullifiers, two output
+   * commitments, the pool fee, and the owner chain address of the inputs.
+   *
+   * Each input supplies the Merkle root it was proven against and the epoch that
+   * root belongs to. Inputs may come from different epochs, which lets a
    * transaction combine notes created before and after a tree rotation.
    *
    * The inputs must all have been committed to the same owner chain address,
-   * which the proof reveals as `utxoOwnerChainAddress`.
+   * which the proof reveals as the last public input.
    */
   spend(
-    utxoRoots: Uint256[],
-    rootEpochs: uint64[],
-    poolFee: uint64,
-    nullifiers: Uint256[],
-    utxoLeaves: Uint256[],
-    utxoOwnerChainAddress: Uint256,
+    zkVerifierTxn: gtxn.Transaction,
     utxoOwnerChainAddressTxn: gtxn.Transaction,
+    rootEpochs: uint64[],
   ) {
-    this.assertOwnerChainAddress(
-      utxoOwnerChainAddressTxn,
-      utxoOwnerChainAddress,
+    this.assertTeeSender();
+    this.assertZkVerifier(zkVerifierTxn);
+
+    const note = zkVerifierTxn.note;
+    assert(
+      note.length === SPEND_WORDS * WORD,
+      "unexpected public input count",
     );
-    this.assertValidRoots(utxoRoots, rootEpochs, nullifiers.length);
+    assert(rootEpochs.length === INPUT_COUNT, "Epoch count must match input count");
+
+    const utxoRoots = [
+      this.noteUint256(note, 0),
+      this.noteUint256(note, 1),
+    ];
+    const nullifiers = [
+      this.noteUint256(note, 2),
+      this.noteUint256(note, 3),
+    ];
+    const utxoLeaves = [
+      this.noteUint256(note, 4),
+      this.noteUint256(note, 5),
+    ];
+    const poolFee = this.noteUint64(note, 6);
+
+    this.assertOwnerChainAddress(utxoOwnerChainAddressTxn, this.noteWord(note, 7));
+    this.assertValidRoots(utxoRoots, rootEpochs, INPUT_COUNT);
 
     const preMBR = Global.currentApplicationAddress.minBalance;
 
     for (const nullifier of nullifiers) {
-      assert(!this.nullifiers(nullifier).exists, "Nullifier already exists");
-
-      this.nullifiers(nullifier).create();
+      this.recordNullifier(nullifier);
     }
 
     // The spend fee comes out of burned input-note value, so it reduces the
@@ -237,15 +334,31 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
    * Append a deposit note commitment to the tree.
    *
    * The creator (the proof verifier/relayer) calls this after validating a
-   * deposit proof. The deposited amount comes directly from the grouped payment,
-   * so the contract does not trust a separate caller-supplied amount.
+   * deposit proof. The proof's public inputs are read from `zkVerifierTxn`'s
+   * note: the output leaf, then the deposited amount. The amount must also equal
+   * the grouped payment, because that is where the funds come from.
    */
-  deposit(payment: gtxn.PaymentTxn, utxoLeaf: Uint256) {
+  deposit(zkVerifierTxn: gtxn.Transaction, payment: gtxn.PaymentTxn) {
     this.assertTeeSender();
+    this.assertZkVerifier(zkVerifierTxn);
+
+    const note = zkVerifierTxn.note;
+    assert(
+      note.length === DEPOSIT_WORDS * WORD,
+      "unexpected public input count",
+    );
+
+    const utxoLeaf = this.noteUint256(note, 0);
+    const depositAmount = this.noteUint64(note, 1);
+
     assert(payment.amount > 0, "Deposit amount must be positive");
     assert(
       payment.receiver === Global.currentApplicationAddress,
       "Deposit payment must be sent to app",
+    );
+    assert(
+      depositAmount === payment.amount,
+      "Deposit amount does not match the proof",
     );
 
     this.poolLiability.value += payment.amount;
@@ -253,37 +366,66 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
   }
 
   /**
-   * Spend input notes, append optional change notes, and pay a public recipient.
+   * Spend input notes, append a change note, and pay a public recipient.
    *
-   * The creator calls this after validating a withdrawal proof whose public
-   * inputs include one `utxoRoot` per input, `nullifiers`, change
-   * `utxoLeaves`, `recipient`, and `withdrawAmount`. The inner payment is atomic
-   * with the nullifier and tree updates.
+   * The proof's public inputs are read from `zkVerifierTxn`'s note: two roots,
+   * two nullifiers, the change commitment, the recipient's address as four
+   * big-endian uint64 limbs, the withdrawal amount, the pool fee, and the owner
+   * chain address of the inputs.
+   *
+   * The revealed recipient is bound to the `recipient` argument so the payout
+   * destination is visible in the call, and the inner payment is atomic with the
+   * nullifier and tree updates.
    */
   withdraw(
-    utxoRoots: Uint256[],
-    rootEpochs: uint64[],
-    poolFee: uint64,
-    nullifiers: Uint256[],
-    utxoLeaves: Uint256[],
-    utxoOwnerChainAddress: Uint256,
+    zkVerifierTxn: gtxn.Transaction,
     utxoOwnerChainAddressTxn: gtxn.Transaction,
+    rootEpochs: uint64[],
     recipient: Account,
-    withdrawAmount: uint64,
   ) {
-    this.assertOwnerChainAddress(
-      utxoOwnerChainAddressTxn,
-      utxoOwnerChainAddress,
+    this.assertTeeSender();
+    this.assertZkVerifier(zkVerifierTxn);
+
+    const note = zkVerifierTxn.note;
+    assert(
+      note.length === WITHDRAW_WORDS * WORD,
+      "unexpected public input count",
+    );
+    assert(rootEpochs.length === INPUT_COUNT, "Epoch count must match input count");
+
+    const utxoRoots = [
+      this.noteUint256(note, 0),
+      this.noteUint256(note, 1),
+    ];
+    const nullifiers = [
+      this.noteUint256(note, 2),
+      this.noteUint256(note, 3),
+    ];
+    const utxoLeaf = this.noteUint256(note, 4);
+    const recipientBytes = op
+      .itob(this.noteUint64(note, 5))
+      .concat(op.itob(this.noteUint64(note, 6)))
+      .concat(op.itob(this.noteUint64(note, 7)))
+      .concat(op.itob(this.noteUint64(note, 8)));
+    const withdrawAmount = this.noteUint64(note, 9);
+    const poolFee = this.noteUint64(note, 10);
+
+    assert(
+      recipientBytes === recipient.bytes,
+      "recipient does not match the proof",
     );
     assert(withdrawAmount > 0, "Withdrawal amount must be positive");
-    this.assertValidRoots(utxoRoots, rootEpochs, nullifiers.length);
+
+    this.assertOwnerChainAddress(
+      utxoOwnerChainAddressTxn,
+      this.noteWord(note, 11),
+    );
+    this.assertValidRoots(utxoRoots, rootEpochs, INPUT_COUNT);
 
     const preMBR = Global.currentApplicationAddress.minBalance;
 
     for (const nullifier of nullifiers) {
-      assert(!this.nullifiers(nullifier).exists, "Nullifier already exists");
-
-      this.nullifiers(nullifier).create();
+      this.recordNullifier(nullifier);
     }
 
     // Burned input-note value pays the withdrawal, fee, and change. Reduce the
@@ -292,9 +434,7 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
     this.reducePoolLiability(poolFee);
     this.reducePoolLiability(withdrawAmount);
 
-    for (const utxoLeaf of utxoLeaves) {
-      this.addLeaf(utxoLeaf);
-    }
+    this.addLeaf(utxoLeaf);
 
     const postMBR = Global.currentApplicationAddress.minBalance;
 

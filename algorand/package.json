@@ -7,11 +7,13 @@
     "build": "pnpm build:contract && pnpm build:client",
     "build:contract": "puya-ts contracts/privacy_pool.algo.ts --out-dir ../.artifacts --output-arc56 --no-output-arc32 --no-output-teal --no-output-source-map",
     "build:client": "algosdk-future .artifacts/PrivacyPool.arc56.json -o generated/PrivacyPoolClient.ts --app-client-import-path @algosdk/future --composer-import-path @algosdk/future",
-    "test": "pnpm build:client && vitest run",
+    "test": "pnpm build:client && vitest run test/privacy_pool.e2e.test.ts",
     "test:e2e": "pnpm build:client && vitest run test/privacy_pool.e2e.test.ts",
     "verify:proof": "tsx bin/verify-proof.ts",
     "localnet:start": "algokit localnet start",
-    "postinstall": "pnpm --filter algorand-ultrahonk run build:dist"
+    "postinstall": "pnpm --filter algorand-ultrahonk run build:dist && pnpm --dir sdk run build",
+    "test:proofs": "pnpm build:client && vitest run test/privacy_pool.proofs.e2e.test.ts",
+    "test:all": "pnpm build:client && vitest run"
   },
   "keywords": [],
   "author": "",
@@ -31,13 +33,16 @@
     "prettier": "^3.9.10",
     "tsx": "^4",
     "typescript": "^7.0.2",
-    "vitest": "^5.0.5"
+    "vitest": "^5.0.5",
+    "@aztec-foundation/bb.js": "6.0.0",
+    "algorand-ultrahonk": "workspace:*"
   },
   "dependencies": {
     "@algorandfoundation/algorand-typescript": "1.4.0-beta.1",
     "@algorandfoundation/puya-ts": "1.4.0-beta.1",
     "@algosdk/future": "0.14.0",
     "algosdk": "^3.9.0",
-    "pathe": "^2.0.3"
+    "pathe": "^2.0.3",
+    "algorand-ultrahonk-sdk": "workspace:*"
   }
 }

@@ -1,0 +1,477 @@
+import algosdk from 'algosdk'
+import { Localnet } from '@algosdk/future'
+import {
+  addressLimbs,
+  encodePublicInputs,
+  fieldToHex,
+  type Field,
+} from 'algorand-ultrahonk-sdk'
+import { PrivacyPoolClient } from '../generated/PrivacyPoolClient'
+
+/** LocalNet, shared by the contract test suites */
+export const localnet = new Localnet()
+
+export const MIN_BALANCE = 100_000n
+
+export const BN254_MOD =
+  21888242871839275222246405745257275088548364400416034343698204186575808495617n
+
+/** The default pool fee the synthetic tests use, which covers two nullifier boxes */
+export const DEFAULT_POOL_FEE = 200_000n
+
+export type Account = Awaited<ReturnType<typeof localnet.generateAccount>>
+
+/** Anything with an Algorand address, such as a logic sig account */
+export type AccountLike = { address: algosdk.Address }
+
+export type DeployedApp = {
+  creator: Account
+  /** The authorized TEE sender; it starts with no ALGO and relies on fee coverage */
+  sender: Account
+  /** A plain account allowed as a verifier, used by the proof-less tests */
+  verifier: Account
+  appClient: PrivacyPoolClient
+  appAddress: PrivacyPoolClient['appAddress']
+}
+
+/** Encode a 32-byte Algorand account the way the pool circuit does */
+export function ownerChainAddressField(account: { address: algosdk.Address }): bigint {
+  const hex = Array.from(account.address.publicKey, (byte) => byte.toString(16).padStart(2, '0')).join('')
+  return BigInt('0x' + hex) % BN254_MOD
+}
+
+/** A bigint as a 32-byte field element */
+export function asField(value: bigint): Field {
+  return fieldToHex(value)
+}
+
+/** Fail fast with a helpful message when LocalNet is not running */
+export async function requireLocalnet(): Promise<void> {
+  try {
+    await localnet.algod.status().do()
+  } catch (error) {
+    throw new Error(
+      'LocalNet is not reachable at http://localhost:4001. Start it with `algokit localnet start` before running the e2e tests.',
+      { cause: error },
+    )
+  }
+}
+
+let prooflessVerifier: Account | undefined
+
+/**
+ * The account the proof-less tests use in the `zkVerifierTxn` slot.
+ *
+ * These tests exercise contract logic, not proofs, so they allowlist a plain
+ * account and let it carry a hand-built note. Only a real HonkVerifier logic sig
+ * makes such a note trustworthy, which is why production bootstraps allowlist
+ * verifier addresses rather than accounts.
+ */
+export async function getProoflessVerifier(): Promise<Account> {
+  // The composer funds a group's opcode-budget simulation fee from the first
+  // adjustable transaction, which can be this account's verifier payment, so it
+  // keeps a balance it never spends.
+  prooflessVerifier ??= await localnet.generateAccount({ fund: 1_000_000n })
+  return prooflessVerifier
+}
+
+export async function deployApp(funding = 5_000_000n): Promise<DeployedApp> {
+  const creator = await localnet.generateAccount({ fund: 10_000_000n })
+  // The authorized sender starts with no ALGO. Calls that spend pool funds use
+  // the app's fee-coverage path, so the sender never needs its own balance.
+  const sender = await localnet.generateAccount({ fund: 0n })
+  const verifier = await getProoflessVerifier()
+
+  const { appClient, appAddress } = await PrivacyPoolClient.create.bare({
+    algod: localnet.algod,
+    sender: creator,
+  })
+
+  // The app account pays the MBR for the tree boxes and nullifier boxes.
+  await localnet
+    .composer()
+    .addPayment({
+      sender: creator,
+      receiver: appAddress,
+      amount: funding,
+      feePercent: 1,
+    })
+    .execute(localnet.algod)
+
+  return { creator, sender, verifier, appClient, appAddress }
+}
+
+export async function bootstrap(
+  appClient: PrivacyPoolClient,
+  creator: Account,
+  teeSenders: Account[],
+  zkVerifiers?: AccountLike[],
+) {
+  const verifiers = zkVerifiers ?? [await getProoflessVerifier()]
+  await appClient.call.bootstrap({
+    sender: creator,
+    args: {
+      teeSenders: teeSenders.map((teeSender) => teeSender.address.toString()),
+      zkVerifiers: verifiers.map((verifier) => verifier.address.toString()),
+    },
+  })
+}
+
+export async function senderKeys(appClient: PrivacyPoolClient): Promise<string[]> {
+  const boxes = await appClient.state.box()
+  return boxes.maps.teeSenders.map((entry) => entry.key)
+}
+
+export async function verifierKeys(appClient: PrivacyPoolClient): Promise<string[]> {
+  const boxes = await appClient.state.box()
+  return boxes.maps.zkVerifiers.map((entry) => entry.key)
+}
+
+/**
+ * Build a zero-ALGO payment that carries an optional note and close.
+ *
+ * The proof-backed tests use it for the owner authorization (which only needs a
+ * sender) and for the verifier stand-in (which needs a note).
+ */
+export async function signerPayment(
+  sender: Account,
+  receiver: algosdk.Address,
+  options: { note?: Uint8Array; close?: boolean; fee?: bigint } = {},
+): Promise<algosdk.TransactionWithSigner> {
+  const suggestedParams = await localnet.algod.getTransactionParams().do()
+  const txn = algosdk.makePaymentTxnWithSuggestedParamsFromObject({
+    sender: sender.address,
+    receiver,
+    amount: 0n,
+    note: options.note,
+    closeRemainderTo: options.close ? receiver : undefined,
+    suggestedParams: { ...suggestedParams, flatFee: true, fee: options.fee ?? 0n },
+  })
+  return { txn, signer: sender.txnSigner }
+}
+
+/**
+ * Build the zero-ALGO payment that authorizes a spend.
+ *
+ * The contract binds the owner chain address revealed by the proof to this
+ * transaction's sender. ARC-4 transaction arguments are placed before the app
+ * call in the group, so this payment only authorizes; the fee-coverage payment
+ * that follows the app call pays the group fee.
+ */
+export async function authorizationPayment(
+  appClient: PrivacyPoolClient,
+  sender: Account,
+): Promise<algosdk.TransactionWithSigner> {
+  const suggestedParams = await localnet.algod.getTransactionParams().do()
+  const txn = algosdk.makePaymentTxnWithSuggestedParamsFromObject({
+    sender: sender.address,
+    receiver: appClient.appAddress,
+    amount: 0n,
+    closeRemainderTo: appClient.appAddress,
+    suggestedParams: { ...suggestedParams, flatFee: true, fee: 0n },
+  })
+
+  return { txn, signer: sender.txnSigner }
+}
+
+/**
+ * Build the transaction that stands in for the proof verifier's transaction.
+ *
+ * A real HonkVerifier sends a zero-amount payment to itself with the proof's
+ * public inputs in the note. The contract reads the pool inputs from that note
+ * and requires the sender to be an allowlisted verifier.
+ */
+export async function verifierNoteTxn(
+  verifier: Account,
+  note: Uint8Array,
+): Promise<algosdk.TransactionWithSigner> {
+  const suggestedParams = await localnet.algod.getTransactionParams().do()
+  const txn = algosdk.makePaymentTxnWithSuggestedParamsFromObject({
+    sender: verifier.address,
+    receiver: verifier.address,
+    amount: 0n,
+    note,
+    suggestedParams: { ...suggestedParams, flatFee: true, fee: 0n },
+  })
+
+  return { txn, signer: verifier.txnSigner }
+}
+
+export async function rotateTeeSender(
+  appClient: PrivacyPoolClient,
+  sender: Account,
+  newTeeSender: Account,
+  feePayer?: Account,
+) {
+  if (!feePayer) {
+    return appClient.call.rotateTeeSender({
+      sender,
+      args: { newTeeSender: newTeeSender.address.toString() },
+    })
+  }
+
+  return localnet
+    .composer()
+    .addMethodCall(
+      appClient.params.rotateTeeSender({
+        sender,
+        staticFee: 0n,
+        args: { newTeeSender: newTeeSender.address.toString() },
+      }),
+    )
+    .addPayment({
+      sender: feePayer,
+      receiver: feePayer.address.toString(),
+      amount: 0n,
+      feePercent: 1,
+    })
+    .execute(localnet.algod)
+}
+
+export async function currentEpoch(appClient: PrivacyPoolClient): Promise<bigint> {
+  const state = await appClient.state.global()
+  return state.keys.epochId ?? 0n
+}
+
+export async function defaultEpochs(appClient: PrivacyPoolClient, count: number): Promise<bigint[]> {
+  const epoch = await currentEpoch(appClient)
+  return Array.from({ length: count }, () => epoch)
+}
+
+export async function sealEpoch(
+  appClient: PrivacyPoolClient,
+  sender: Account,
+  feePayer: Account,
+) {
+  return localnet
+    .composer()
+    .addMethodCall(appClient.params.sealEpoch({ sender, staticFee: 0n }))
+    .addPayment({
+      sender: feePayer,
+      receiver: feePayer.address.toString(),
+      amount: 0n,
+      feePercent: 1,
+    })
+    .execute(localnet.algod)
+}
+
+/** The note a proof-less spend submits: its own fabricated public inputs */
+export function spendNote(params: {
+  utxoRoots: bigint[]
+  nullifiers: bigint[]
+  utxoLeaves: bigint[]
+  fee: bigint
+  ownerChainAddress: bigint
+}): Uint8Array {
+  const [firstRoot] = params.utxoRoots
+  return encodePublicInputs('spend_2x2', {
+    utxoRoots: [asField(params.utxoRoots[0] ?? firstRoot!), asField(params.utxoRoots[1] ?? firstRoot!)] as [
+      Field,
+      Field,
+    ],
+    nullifiers: params.nullifiers.map(asField) as [Field, Field],
+    utxoLeaves: params.utxoLeaves.map(asField) as [Field, Field],
+    fee: params.fee,
+    ownerChainAddress: asField(params.ownerChainAddress),
+  })
+}
+
+/** The note a proof-less withdrawal submits */
+export function withdrawNote(params: {
+  utxoRoots: bigint[]
+  nullifiers: bigint[]
+  utxoLeaf: bigint
+  recipient: string
+  withdrawAmount: bigint
+  fee: bigint
+  ownerChainAddress: bigint
+}): Uint8Array {
+  const [firstRoot] = params.utxoRoots
+  return encodePublicInputs('withdraw', {
+    utxoRoots: [asField(params.utxoRoots[0] ?? firstRoot!), asField(params.utxoRoots[1] ?? firstRoot!)] as [
+      Field,
+      Field,
+    ],
+    nullifiers: params.nullifiers.map(asField) as [Field, Field],
+    utxoLeaf: asField(params.utxoLeaf),
+    withdrawRecipient: addressLimbs(algosdk.decodeAddress(params.recipient).publicKey),
+    withdrawAmount: params.withdrawAmount,
+    fee: params.fee,
+    ownerChainAddress: asField(params.ownerChainAddress),
+  })
+}
+
+/** The note a proof-less deposit submits */
+export function depositNote(params: { utxoLeaf: bigint; depositAmount: bigint }): Uint8Array {
+  return encodePublicInputs('deposit', {
+    utxoLeaf: asField(params.utxoLeaf),
+    depositAmount: params.depositAmount,
+  })
+}
+
+export async function spend(
+  appClient: PrivacyPoolClient,
+  sender: Account,
+  params: {
+    utxoRoots: bigint[]
+    epochs?: bigint[]
+    fee?: bigint
+    nullifiers: bigint[]
+    utxoLeaves: bigint[]
+    ownerChainAddress?: bigint
+    ownerChainAddressSigner?: Account
+    verifier?: Account
+  },
+) {
+  const utxoRoots =
+    params.utxoRoots.length === 1 && params.nullifiers.length > 1
+      ? Array.from({ length: params.nullifiers.length }, () => params.utxoRoots[0])
+      : params.utxoRoots
+  const epochs = params.epochs ?? (await defaultEpochs(appClient, params.nullifiers.length))
+  const ownerChainAddress = params.ownerChainAddress ?? ownerChainAddressField(sender)
+  const fee = params.fee ?? DEFAULT_POOL_FEE
+  const authPayment = await authorizationPayment(appClient, params.ownerChainAddressSigner ?? sender)
+  const zkVerifierTxn = await verifierNoteTxn(
+    params.verifier ?? (await getProoflessVerifier()),
+    spendNote({ utxoRoots, nullifiers: params.nullifiers, utxoLeaves: params.utxoLeaves, fee, ownerChainAddress }),
+  )
+
+  return localnet
+    .composer()
+    .addMethodCall(
+      appClient.params.spend({
+        sender,
+        // The sender may have no ALGO; the authorization payment covers the fee.
+        staticFee: 0n,
+        args: {
+          zkVerifierTxn,
+          utxoOwnerChainAddressTxn: authPayment,
+          rootEpochs: epochs,
+        },
+      }),
+    )
+    .addPayment({
+      sender,
+      receiver: appClient.appAddress.toString(),
+      amount: 0n,
+      closeRemainderTo: appClient.appAddress.toString(),
+      feePercent: 1,
+    })
+    .execute(localnet.algod)
+}
+
+export async function deposit(
+  appClient: PrivacyPoolClient,
+  creator: Account,
+  sender: Account,
+  params: {
+    amount: bigint
+    utxoLeaf: bigint
+    paymentReceiver?: string
+    verifier?: Account
+  },
+) {
+  const zkVerifierTxn = await verifierNoteTxn(
+    params.verifier ?? (await getProoflessVerifier()),
+    depositNote({ utxoLeaf: params.utxoLeaf, depositAmount: params.amount }),
+  )
+
+  return localnet
+    .composer()
+    .addPayment({
+      sender: creator,
+      receiver: sender.address.toString(),
+      // Keep the sender above min balance for the duration of the deposit.
+      amount: MIN_BALANCE + params.amount,
+      feePercent: 1,
+    })
+    .addMethodCall(
+      appClient.params.deposit({
+        sender,
+        staticFee: 0n,
+        args: {
+          zkVerifierTxn,
+          payment: {
+            sender,
+            receiver: params.paymentReceiver ?? appClient.appAddress.toString(),
+            amount: params.amount,
+            staticFee: 0n,
+          },
+        },
+      }),
+    )
+    .addPayment({
+      sender,
+      receiver: creator.address.toString(),
+      amount: 0n,
+      closeRemainderTo: creator.address.toString(),
+      staticFee: 0n,
+    })
+    .execute(localnet.algod)
+}
+
+export async function withdraw(
+  appClient: PrivacyPoolClient,
+  sender: Account,
+  params: {
+    utxoRoots: bigint[]
+    epochs?: bigint[]
+    fee?: bigint
+    nullifiers: bigint[]
+    utxoLeaves: bigint[]
+    recipient: string
+    amount: bigint
+    ownerChainAddress?: bigint
+    verifier?: Account
+  },
+) {
+  const utxoRoots =
+    params.utxoRoots.length === 1 && params.nullifiers.length > 1
+      ? Array.from({ length: params.nullifiers.length }, () => params.utxoRoots[0])
+      : params.utxoRoots
+  const epochs = params.epochs ?? (await defaultEpochs(appClient, params.nullifiers.length))
+  const ownerChainAddress = params.ownerChainAddress ?? ownerChainAddressField(sender)
+  const fee = params.fee ?? DEFAULT_POOL_FEE
+  const utxoLeaf = params.utxoLeaves[0] ?? 0n
+  const authPayment = await authorizationPayment(appClient, sender)
+  const zkVerifierTxn = await verifierNoteTxn(
+    params.verifier ?? (await getProoflessVerifier()),
+    withdrawNote({
+      utxoRoots,
+      nullifiers: params.nullifiers,
+      utxoLeaf,
+      recipient: params.recipient,
+      withdrawAmount: params.amount,
+      fee,
+      ownerChainAddress,
+    }),
+  )
+
+  return localnet
+    .composer()
+    .addMethodCall(
+      appClient.params.withdraw({
+        sender,
+        // The sender may have no ALGO; the authorization payment covers the fee.
+        staticFee: 0n,
+        args: {
+          zkVerifierTxn,
+          utxoOwnerChainAddressTxn: authPayment,
+          rootEpochs: epochs,
+          recipient: params.recipient,
+        },
+      }),
+    )
+    .addPayment({
+      sender,
+      receiver: appClient.appAddress.toString(),
+      amount: 0n,
+      closeRemainderTo: appClient.appAddress.toString(),
+      feePercent: 1,
+    })
+    .execute(localnet.algod)
+}
+
+export async function lastRoot(appClient: PrivacyPoolClient): Promise<bigint> {
+  return appClient.state.keys.lastComputedRoot()
+}

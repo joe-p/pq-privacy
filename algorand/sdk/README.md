@@ -116,6 +116,33 @@ The SDK validates the verification key's layout and that the public inputs have
 the length the key declares, and throws `VerificationKeyMismatchError` or
 `PublicInputsLengthError` otherwise.
 
+### Pool notes, Merkle paths and the verifier note
+
+The pool's witnesses need the same hashes the contract and the circuits use, so
+the SDK bundles them instead of leaving each caller to reimplement them:
+
+```ts
+import {
+  addressField, addressLimbs,
+  buildDepositInputs, buildSpend2x2Inputs, buildWithdrawInputs,
+  encodePublicInputs, decodePublicInputs,
+  emptyRoot, merklePath, merkleNode, merkleRoot, noteCommitment, noteNullifier,
+  ownerHash, PoolTree, rootFromPath, zeroSubtreeRoots,
+  avmPoseidon2Hash, permutationT3, permutationT8,
+} from 'algorand-ultrahonk-sdk'
+```
+
+- `poseidon2.ts` implements the AVM's `poseidon2 BN254t2` Merkle-Damgard hash
+  (`avmPoseidon2Hash`) and the Noir `t3`/`t8` permutations the note commitment
+  and nullifier use. Its parameter tables are generated from
+  `circuit/pool/src/avm_poseidon2.nr` and the pinned `taceo-poseidon2` crate, and
+  are checked in CI with `pnpm check:poseidon2-params`.
+- `pool.ts` builds note commitments, nullifiers, Merkle levels and paths, and a
+  `PoolTree` mirror of the contract's leaf list. The `build*Inputs` helpers turn
+  notes and a tree into the typed circuit inputs, and
+  `encodePublicInputs`/`decodePublicInputs` read and write the 32-byte word
+  layout the contract parses out of the verifier transaction's note.
+
 ## Compatibility
 
 Proving uses `verifierTarget: 'evm'` (Keccak transcript) on every bb.js call, so
@@ -141,10 +168,11 @@ needs an algod HTTP client.
 ## Tests and artifacts
 
 ```sh
-mise run test:sdk             # WASM proving, VK parity, local verification
+mise run test:sdk             # WASM proving, VK parity, local verification, pool hashes
 mise run test:sdk:localnet    # prove then execute/simulate against LocalNet
 mise run check:sdk-artifacts  # fail if circuits/ is out of date with circuit/
 mise run build:sdk-artifacts  # regenerate circuits/ with nargo 1.0.0 + bb 6.0.0
+pnpm check:poseidon2-params   # fail if the Poseidon2 tables drift from their sources
 ```
 
 The committed artifacts live in `circuits/<circuit>/`, and
