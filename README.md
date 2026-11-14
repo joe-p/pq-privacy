@@ -12,7 +12,27 @@ Each transactions involves two ZK proofs:
 1. ProveKit: A Spartan + WHIR-based ZK SNARK
 2. UltraHonk: A PLONK-ish ZK SNARK
 
-To transact, the client proves both SNARKs locally and then sends the proofs to a TEE. The TEE verifies the PQ ProveKit proof and then sends a transaction to the Algorand contract. The UltraHonk proof is verified on-chain.
+To transact, the client proves both SNARKs locally and then sends the proofs to a TEE. The TEE verifies the PQ ProveKit proof and returns a signature attesting to the verification. The UltraHonk proof is verified on-chain.
+
+```mermaid
+sequenceDiagram
+    actor Alice
+    actor Bob
+    participant Client
+    participant Contracts@{ "type" : "collections" }
+    participant TEE
+    loop chain follower
+        Client-->Contracts: Construct utxo merkle tree
+    end
+    Alice->>Bob: Encrypted utxo secrets<br>HPKE with hybrid KEM
+    Bob->>Client:  utxo secrets<br>(plaintext)
+    Note over Client: Prove ProveKit + Ultrahonk<br>Secrets never leave client
+    Client->>TEE: ProveKit Proof<br>Proof + VK + Public Signals
+    Note over TEE: Verifies ProveKit proof
+    TEE->>Client: ML-DSA65 + Ed25519 Signature<br>Attests that the VK + Proof + Signals verify
+    Client->>Contracts: App call w/ lsigs
+    Note over Contracts: Verifies TEE signature<br>Verifies ultrahonk proof<br>Progresses pool state
+```
 
 ### Why ProveKit
 
@@ -43,9 +63,7 @@ If/when ECC is broken we can no longer trust the soundness of UltraHonk. This me
 
 ##### TEE PQ Assumption
 
-It should be noted that TEEs today are NOT PQ-secure. The underlying assumption of this protocol is that by the time ECC is broken the TEE attestation processes used will be PQ-secure. This also means that TEE verification must happen off-chain.
-
-Intel's next Xeon generation will have PQ TDX attestation and Intel has committed to fully PQC by 2029 ([source](https://community.intel.com/t/post-quantum-signatures-for-sgx-tdx-dcap-attestation-planned-and-when/144115/2))
+It should be noted that TEE attestation today is NOT PQ-secure. The underlying assumption of this protocol is that the TEE attestation occurred prior to Q-Day. The TEE application is written in such a way that it can self-attest across reboots/firmware updates without using ECC.
 
 ## Circuits
 
@@ -440,11 +458,15 @@ keys for `deposit`, `spend_2x2` and `withdraw`, regenerated from `circuit/` with
 proofs verify against the on-chain verifier.
 
 ```ts
-import { buildVerificationGroup, circuits, createProver } from 'algorand-ultrahonk-sdk'
+import {
+  buildVerificationGroup,
+  circuits,
+  createProver,
+} from "algorand-ultrahonk-sdk";
 
-const prover = await createProver({ threads: 1 })
-const proof = await prover.deposit(inputs)
-await prover.verifyLocal({ ...proof, verificationKey: circuits.deposit.vk })
+const prover = await createProver({ threads: 1 });
+const proof = await prover.deposit(inputs);
+await prover.verifyLocal({ ...proof, verificationKey: circuits.deposit.vk });
 
 const { group, verifierAddress } = await buildVerificationGroup({
   algod,
@@ -452,7 +474,7 @@ const { group, verifierAddress } = await buildVerificationGroup({
   proof: proof.proof,
   publicInputs: proof.publicInputs,
   feePayer,
-})
+});
 // Append application calls to `group`, then execute or simulate it.
 ```
 
@@ -529,7 +551,7 @@ The suite covers every binary package in `circuit/` with both native backends:
    rejected.
 4. A spend with unbalanced values and a deposit with a mismatched amount are
    rejected. UltraHonk reports the Noir assertion message through `nargo
-   execute`; ProveKit currently reports the generic `Failed assertion`.
+execute`; ProveKit currently reports the generic `Failed assertion`.
 5. A `deposit` smoke test runs the actual `ultrahonk` binary.
 
 The on-chain suite runs five cases per circuit:
@@ -654,8 +676,8 @@ inputs in the app call and verify the signature, without carrying the proof or
 revealing any private witness signals.
 
 Because the verifier key is supplied by the caller, the enclave does not decide
-which circuit is valid. The signature instead attests that *this* public
-statement was proven under *this* key. A relying party must pin the expected
+which circuit is valid. The signature instead attests that _this_ public
+statement was proven under _this_ key. A relying party must pin the expected
 `sha256(verifier.pkv)` value and reject any signature whose message contains a
 different digest; otherwise a caller could ask the enclave to verify against a
 key for an unrelated (or trivial) circuit. A relying party should also verify
@@ -831,10 +853,10 @@ fee, owner address or amount is passed as an app argument, so a relayer cannot
 submit values the proof never authorised. The pinned layout is what tells the
 circuits apart: a note of the wrong length means the wrong circuit.
 
-| method | public-input words (in order) |
-| --- | --- |
-| `deposit` | output leaf, deposit amount |
-| `spend` | 2 roots, 2 nullifiers, 2 output commitments, fee, owner chain address |
+| method     | public-input words (in order)                                                                                             |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `deposit`  | output leaf, deposit amount                                                                                               |
+| `spend`    | 2 roots, 2 nullifiers, 2 output commitments, fee, owner chain address                                                     |
 | `withdraw` | 2 roots, 2 nullifiers, change commitment, recipient (4 big-endian u64 limbs), withdrawal amount, fee, owner chain address |
 
 Amounts arrive as 32-byte field words, so the contract checks that the top 24
