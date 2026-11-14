@@ -616,22 +616,78 @@ tiny TCP protocol:
 ```text
 0x01                     -> [u32 len][ML-DSA-65 vk, 1952] [u32 len][Ed25519 vk, 32]
 0x02 [u32 len][message]  -> [u32 len][ML-DSA-65 sig, 3309] [u32 len][Ed25519 sig, 64]
+0x03 [u32 len][verifier.pkv] [u32 len][proof.np] [u32 len][public inputs]
+                         -> [u8 status]
+                            status 0x00:
+                              [u32 len][signed message]
+                              [u32 len][ML-DSA-65 sig, 3309]
+                              [u32 len][Ed25519 sig, 64]
+                            status 0x01:
+                              [u32 len][UTF-8 error string]
 ```
 
-Both signatures cover the same raw message bytes (no extra prefix is added, so
-the Ed25519 half can also authorize an Algorand transaction payload). This is a
-hybrid signature only if the relying party verifies **both** and rejects when
-either fails: an on-chain verifier that accepts only the Ed25519 half still has
-pre-quantum security, and one that accepts only ML-DSA-65 still relies on the
-TEE. Each scheme seed is a separately labelled SHA-512 expansion of the master
-seed (`pq-privacy/sgx-app/mldsa65/v1` and `pq-privacy/sgx-app/ed25519/v1`), so
-the two private keys are independent, neither is the master seed, and neither
-reveals the other.
+`0x03` is the ProveKit verification command. It decodes the caller-supplied
+`verifier.pkv`, decodes the `proof.np` bytes, checks that the proof's embedded
+public inputs exactly match the supplied public inputs, and runs the ProveKit
+verifier. Only then does it sign the returned message with both halves of the
+hybrid key. On verification failure it returns status `0x01` and no signature.
+
+`public inputs` are the proof's public inputs as concatenated **32-byte
+big-endian** field words (the same layout used by `proving::public_inputs` and
+the on-chain verifier notes). The count must match the proof's public input
+count, and non-canonical field words are rejected rather than reduced. Private
+witness signals are never sent to the enclave, compared, or included in the
+signed message.
+
+The signed message is a domain-separated envelope over public data only:
+
+```text
+"pq-privacy/sgx-app/provekit-verify/v2"
+sha256(verifier.pkv)
+u32be public_input_count || public inputs (32 bytes each)
+```
+
+The proof bytes are deliberately **not** in the signed message. The enclave
+verifies the proof off-chain and then signs the public statement it proves. An
+Algorand contract can therefore rebuild the signed message from the public
+inputs in the app call and verify the signature, without carrying the proof or
+revealing any private witness signals.
+
+Because the verifier key is supplied by the caller, the enclave does not decide
+which circuit is valid. The signature instead attests that *this* public
+statement was proven under *this* key. A relying party must pin the expected
+`sha256(verifier.pkv)` value and reject any signature whose message contains a
+different digest; otherwise a caller could ask the enclave to verify against a
+key for an unrelated (or trivial) circuit. A relying party should also verify
+both signature halves over the returned message.
+
+Both signatures over `0x02` cover the same raw message bytes (no extra prefix is
+added, so the Ed25519 half can also authorize an Algorand transaction payload).
+This is a hybrid signature only if the relying party verifies **both** and
+rejects when either fails: an on-chain verifier that accepts only the Ed25519
+half still has pre-quantum security, and one that accepts only ML-DSA-65 still
+relies on the TEE. Each scheme seed is a separately labelled SHA-512 expansion
+of the master seed (`pq-privacy/sgx-app/mldsa65/v1` and
+`pq-privacy/sgx-app/ed25519/v1`), so the two private keys are independent,
+neither is the master seed, and neither reveals the other.
 
 The host-side persistence service is reached at `SGX_STORAGE_ADDR` (default
 `127.0.0.1:9100`) and uses a matching two-command protocol (`0x01` load, `0x02`
 save). The client socket listens at `SGX_LISTEN_ADDR` (default
 `127.0.0.1:8080`).
+
+### Verifier key trust model
+
+The `0x03` request carries the verifier key, so no key material is embedded in
+or provisioned into the enclave. The enclave only needs the key bytes long
+enough to decode and verify the proof; it signs the key's SHA-256 digest as part
+of the response so clients can pin the key they expect.
+
+This means the trust model is explicit: the enclave verifies the proof against
+whatever key the caller supplies, and the signature says which key was used.
+The caller or on-chain contract must compare the digest in the signed message
+with the digest of the expected circuit key
+(`artifacts/provekit/<circuit>/verifier.pkv`).
 
 ### Running without SGX hardware
 
@@ -661,8 +717,21 @@ cargo test -p sgx-app   # or: mise run test:sgx
 ```
 
 covers seal/unseal across reboots and CPU microcode updates, tamper rejection,
-hybrid keypair persistence, and the public-key/signing socket protocol including
-verification of both signature halves.
+hybrid keypair persistence, the public-key/signing socket protocol including
+verification of both signature halves, and the `0x03` message encoding and
+request validation.
+
+The full proof-backed verification path is opt-in because it generates real
+ProveKit keys and a proof with `provekit-cli` and `nargo`:
+
+```sh
+cargo test -p sgx-app -- --ignored   # or: mise run test:sgx:provekit
+```
+
+It proves the deposit circuit, verifies the proof through the `0x03` socket
+command, checks both signatures over the returned message, checks that the
+message contains the public inputs but not the proof bytes, and checks that
+tampered public inputs, a tampered proof, and a wrong verifier key are rejected.
 
 To build the real SGX backend:
 

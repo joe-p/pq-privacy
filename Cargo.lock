@@ -4471,12 +4471,19 @@ name = "sgx-app"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "anyhow",
+ "ark-ff 0.6.0",
  "ed25519-dalek",
  "getrandom 0.2.17",
  "hmac 0.12.1",
  "ml-dsa",
+ "provekit-common",
+ "provekit-verifier",
+ "proving",
  "sgx-isa",
  "sha2 0.10.9",
+ "xz2",
+ "zstd",
 ]
 
 [[package]]

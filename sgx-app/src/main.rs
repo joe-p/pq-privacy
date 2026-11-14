@@ -12,10 +12,14 @@ use std::convert::TryInto;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
+mod provekit;
+use provekit::{verify_and_encode, MAX_PROOF_LEN, MAX_PUBLIC_INPUTS_LEN, MAX_VERIFIER_KEY_LEN};
+
 const DEFAULT_STORAGE_ADDR: &str = "127.0.0.1:9100"; // Host persistence shim
 const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8080"; // Client signing socket
 const HEADER_LEN: usize = 82; // 16 cpusvn + 2 isvsvn + 32 keyid + 16 attr + 4 misc + 12 nonce
 const MAX_SEALED_BLOB_LEN: usize = HEADER_LEN + 32 + 16; // seed + AES-GCM tag
+const MAX_SIGN_MESSAGE_LEN: usize = 1_048_576;
 
 /// Hardware security metadata recorded when sealing and verified on unseal.
 #[derive(Clone, Debug)]
@@ -380,10 +384,33 @@ pub fn load_or_create_keypair<H: SgxHardware>(
 //
 // 0x01                     -> [u32 len][ML-DSA-65 vk] [u32 len][Ed25519 vk]
 // 0x02 [u32 len][message]  -> [u32 len][ML-DSA-65 sig] [u32 len][Ed25519 sig]
+// 0x03 [u32 len][verifier.pkv] [u32 len][proof.np] [u32 len][public inputs]
+//                          -> [u8 status]
+//                             status 0x00: [u32 len][signed message]
+//                                          [u32 len][ML-DSA-65 sig]
+//                                          [u32 len][Ed25519 sig]
+//                             status 0x01: [u32 len][error string]
 
 fn write_blob(stream: &mut TcpStream, blob: &[u8]) -> io::Result<()> {
     stream.write_all(&(blob.len() as u32).to_le_bytes())?;
     stream.write_all(blob)
+}
+
+/// Read one length-prefixed blob, refusing to allocate more than `max` bytes.
+fn read_blob(stream: &mut TcpStream, max: usize, what: &str) -> io::Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{what} too large ({len} bytes, maximum {max})"),
+        ));
+    }
+
+    let mut blob = vec![0u8; len];
+    stream.read_exact(&mut blob)?;
+    Ok(blob)
 }
 
 pub fn handle_client(mut stream: TcpStream, keys: &HybridKeypair) -> io::Result<()> {
@@ -398,22 +425,30 @@ pub fn handle_client(mut stream: TcpStream, keys: &HybridKeypair) -> io::Result<
         }
         0x02 => {
             // Read [u32 len][msg] (capped at 1 MB) and return both signatures.
-            let mut len_buf = [0u8; 4];
-            stream.read_exact(&mut len_buf)?;
-            let len = u32::from_le_bytes(len_buf) as usize;
-            if len > 1_048_576 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "payload too large",
-                ));
-            }
-
-            let mut msg = vec![0u8; len];
-            stream.read_exact(&mut msg)?;
+            let msg = read_blob(&mut stream, MAX_SIGN_MESSAGE_LEN, "message")?;
 
             let sig = keys.sign(&msg);
             write_blob(&mut stream, sig.mldsa.as_slice())?;
             write_blob(&mut stream, &sig.ed25519)?;
+        }
+        0x03 => {
+            let verifier_key = read_blob(&mut stream, MAX_VERIFIER_KEY_LEN, "verifier key")?;
+            let proof = read_blob(&mut stream, MAX_PROOF_LEN, "proof")?;
+            let public_inputs = read_blob(&mut stream, MAX_PUBLIC_INPUTS_LEN, "public inputs")?;
+
+            match verify_and_encode(&verifier_key, &proof, &public_inputs) {
+                Ok(message) => {
+                    stream.write_all(&[0x00])?;
+                    write_blob(&mut stream, &message)?;
+                    let sig = keys.sign(&message);
+                    write_blob(&mut stream, sig.mldsa.as_slice())?;
+                    write_blob(&mut stream, &sig.ed25519)?;
+                }
+                Err(error) => {
+                    stream.write_all(&[0x01])?;
+                    write_blob(&mut stream, format!("{error:#}").as_bytes())?;
+                }
+            }
         }
         _ => {
             return Err(io::Error::new(
@@ -426,7 +461,8 @@ pub fn handle_client(mut stream: TcpStream, keys: &HybridKeypair) -> io::Result<
 }
 
 /// Loads (or creates and seals) the enclave signing keys, then serves the
-/// `0x01` (public keys) and `0x02` (sign) commands until the listener fails.
+/// `0x01` (public keys), `0x02` (sign) and `0x03` (verify proof + sign)
+/// commands until the listener fails.
 pub fn run_server<H: SgxHardware>(hw: &H, storage_addr: &str, listen_addr: &str) -> io::Result<()> {
     let keys = load_or_create_keypair(hw, storage_addr)?;
 
@@ -476,6 +512,7 @@ mod tests {
     use ml_dsa::{
         signature::Verifier, EncodedSignature, EncodedVerifyingKey as EncodedVk, VerifyingKey,
     };
+    use sha2::Sha256;
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -664,5 +701,140 @@ mod tests {
             .verify(msg, &ed_sig)
             .expect("Ed25519 signature must verify");
         assert!(remote_ed_vk.verify(b"other message", &ed_sig).is_err());
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    fn provekit_request(
+        addr: std::net::SocketAddr,
+        verifier_key: &[u8],
+        proof: &[u8],
+        public_inputs: &[u8],
+    ) -> (u8, Vec<Vec<u8>>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(&[0x03]).unwrap();
+        write_blob(&mut s, verifier_key).unwrap();
+        write_blob(&mut s, proof).unwrap();
+        write_blob(&mut s, public_inputs).unwrap();
+
+        let mut status = [0u8; 1];
+        s.read_exact(&mut status).unwrap();
+        let blobs = match status[0] {
+            0x00 => vec![read_blob(&mut s), read_blob(&mut s), read_blob(&mut s)],
+            0x01 => vec![read_blob(&mut s)],
+            other => panic!("unexpected status 0x{other:02x}"),
+        };
+        (status[0], blobs)
+    }
+
+    #[test]
+    #[ignore = "requires provekit-cli and nargo; run `mise run test:sgx:provekit`"]
+    fn test_provekit_verify_then_sign_socket() {
+        use proving::{Backend, BackendKind};
+
+        // Generate one real deposit proof and its verifier key.
+        let out_dir = std::env::temp_dir().join(format!(
+            "pq-privacy-sgx-app-provekit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let backend = Backend::from_kind(BackendKind::ProveKit)
+            .expect("ProveKit backend")
+            .with_out_dir(out_dir.clone());
+        let package = backend.find_package("deposit").expect("deposit package");
+        let artifacts = backend.prove(&package, None).expect("proving deposit");
+
+        let verifier_key = std::fs::read(&artifacts.vk).unwrap();
+        let proof = std::fs::read(&artifacts.proof).unwrap();
+        let words = backend.public_inputs(&artifacts).unwrap();
+        let public_inputs: Vec<u8> = words.iter().flat_map(|word| word.iter().copied()).collect();
+
+        let keys = HybridKeypair {
+            mldsa: SigningKey::<MlDsa65>::from_seed(&B32::from([0x33u8; 32])),
+            ed25519: Ed25519SigningKey::from_bytes(&[0x44u8; 32]),
+        };
+        let expected = keys.public_key();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                if let Err(error) = handle_client(stream, &keys) {
+                    eprintln!("test server error: {error}");
+                }
+            }
+        });
+
+        // A valid proof, matching public inputs, and the matching key are accepted and signed.
+        let (status, blobs) = provekit_request(addr, &verifier_key, &proof, &public_inputs);
+        assert_eq!(status, 0x00, "valid proof rejected: {blobs:?}");
+        let message = &blobs[0];
+        let mldsa_sig = &blobs[1];
+        let ed25519_sig = &blobs[2];
+
+        assert!(message.starts_with(provekit::MESSAGE_DOMAIN));
+        assert!(
+            contains(message, &Sha256::digest(&verifier_key)),
+            "message must bind the verifier key digest"
+        );
+        assert!(
+            contains(message, &public_inputs),
+            "message must bind the public inputs"
+        );
+        assert!(
+            !contains(message, &proof),
+            "message must not contain the proof or any private witness data"
+        );
+
+        // Both signature halves cover the returned message.
+        let enc_vk = EncodedVk::<MlDsa65>::try_from(expected.mldsa.as_slice()).unwrap();
+        let remote_vk = VerifyingKey::<MlDsa65>::decode(&enc_vk);
+        let enc_sig = EncodedSignature::<MlDsa65>::try_from(mldsa_sig.as_slice()).unwrap();
+        let sig = Signature::<MlDsa65>::decode(&enc_sig).unwrap();
+        remote_vk
+            .verify(message, &sig)
+            .expect("ML-DSA-65 signature over the returned message");
+
+        let vk_bytes: [u8; 32] = expected.ed25519;
+        let remote_ed_vk = Ed25519VerifyingKey::from_bytes(&vk_bytes).unwrap();
+        let ed_sig_bytes: [u8; 64] = ed25519_sig.as_slice().try_into().unwrap();
+        let ed_sig = Ed25519Signature::from_bytes(&ed_sig_bytes);
+        remote_ed_vk
+            .verify(message, &ed_sig)
+            .expect("Ed25519 signature over the returned message");
+
+        // Public inputs the proof did not authorize are rejected.
+        let mut wrong_inputs = public_inputs.clone();
+        wrong_inputs[0] ^= 0x01;
+        let (status, blobs) = provekit_request(addr, &verifier_key, &proof, &wrong_inputs);
+        assert_eq!(status, 0x01, "tampered public inputs were accepted");
+        assert!(
+            String::from_utf8_lossy(&blobs[0]).contains("does not match"),
+            "unexpected rejection reason: {}",
+            String::from_utf8_lossy(&blobs[0])
+        );
+
+        // A proof that no longer verifies is rejected.
+        let mut tampered_proof = proof.clone();
+        let middle = tampered_proof.len() / 2;
+        tampered_proof[middle] ^= 0x01;
+        let (status, _) = provekit_request(addr, &verifier_key, &tampered_proof, &public_inputs);
+        assert_eq!(status, 0x01, "tampered proof was accepted");
+
+        // A verifier key that does not match the proof is rejected.
+        let mut wrong_key = verifier_key.clone();
+        let middle = wrong_key.len() / 2;
+        wrong_key[middle] ^= 0x01;
+        let (status, _) = provekit_request(addr, &wrong_key, &proof, &public_inputs);
+        assert_eq!(status, 0x01, "wrong verifier key was accepted");
+
+        let _ = std::fs::remove_dir_all(&out_dir);
     }
 }
