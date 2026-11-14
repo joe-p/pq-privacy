@@ -1,0 +1,21 @@
+[package]
+name = "sgx-app"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+# Default features are disabled on the crypto crates: their `getrandom`/
+# `pkcs8`/`std` support is not needed and does not build for the SGX target.
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "zeroize"] }
+sha2 = { version = "0.10", default-features = false }
+
+# Real SGX hardware instructions (compiled only when targeting Fortanix EDP)
+[target.'cfg(target_env = "sgx")'.dependencies]
+sgx-isa = { version = "0.6", features = ["sgxstd"] }
+
+# Host-side software emulation for local dev & `cargo test` without SGX hardware
+[target.'cfg(not(target_env = "sgx"))'.dependencies]
+hmac = "0.12"
+getrandom = "0.2"

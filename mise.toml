@@ -41,6 +41,10 @@ run = "cd algorand/sdk && pnpm test"
 description = "Run the SDK on-chain verification tests against LocalNet"
 run = "cd algorand/sdk && pnpm test:localnet"
 
+[tasks."test:sgx"]
+description = "Run the sgx-app unit tests (mock enclave, no SGX hardware needed)"
+run = "cargo test -p sgx-app"
+
 [tasks."test:zk"]
 description = "Run every opt-in ZK prove/verify e2e test"
 run = "mise run test:zk:ultrahonk && mise run test:zk:provekit && mise run test:zk:algorand && mise run test:sdk"

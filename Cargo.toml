@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["host", "ultrahonk", "proving", "e2e"]
+members = ["host", "ultrahonk", "proving", "e2e", "sgx-app"]
 
 [workspace.package]
 version = "0.1.0"

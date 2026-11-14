@@ -7,3 +7,7 @@ node_modules/
 
 /algorand/.artifacts/
 /algorand/generated/
+
+# sgx-app local development sealed state
+.sgx-sealed-state
+.sgx-sealed-state.tmp

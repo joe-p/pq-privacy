@@ -601,6 +601,76 @@ Backends whose toolchains are missing are skipped unless they were selected
 explicitly. Generated keys and proofs are written under
 `target/bench/proving/<backend>/<package>/`.
 
+## SGX enclave signer (`sgx-app`)
+
+`sgx-app` is the TEE signer service. It holds a **hybrid** signing identity: an
+ML-DSA-65 key (post-quantum) and an Ed25519 key (classical, and directly usable
+as an Algorand account key). Both are derived from a single 32-byte master seed
+that is sealed with an SGX sealing key: the AES-128-GCM key comes from
+`ENCLU[EGETKEY]` bound to the enclave's `MRENCLAVE`, the CPU `CPUSVN` and
+`ISVSVN`, and the `DEBUG`/`MODE64BIT` attributes. The sealed blob lives on the
+host, so the untrusted host only ever sees ciphertext. On startup the app
+unseals the seed (resealing if the CPU microcode SVN changed) and then serves a
+tiny TCP protocol:
+
+```text
+0x01                     -> [u32 len][ML-DSA-65 vk, 1952] [u32 len][Ed25519 vk, 32]
+0x02 [u32 len][message]  -> [u32 len][ML-DSA-65 sig, 3309] [u32 len][Ed25519 sig, 64]
+```
+
+Both signatures cover the same raw message bytes (no extra prefix is added, so
+the Ed25519 half can also authorize an Algorand transaction payload). This is a
+hybrid signature only if the relying party verifies **both** and rejects when
+either fails: an on-chain verifier that accepts only the Ed25519 half still has
+pre-quantum security, and one that accepts only ML-DSA-65 still relies on the
+TEE. Each scheme seed is a separately labelled SHA-512 expansion of the master
+seed (`pq-privacy/sgx-app/mldsa65/v1` and `pq-privacy/sgx-app/ed25519/v1`), so
+the two private keys are independent, neither is the master seed, and neither
+reveals the other.
+
+The host-side persistence service is reached at `SGX_STORAGE_ADDR` (default
+`127.0.0.1:9100`) and uses a matching two-command protocol (`0x01` load, `0x02`
+save). The client socket listens at `SGX_LISTEN_ADDR` (default
+`127.0.0.1:8080`).
+
+### Running without SGX hardware
+
+When built for the host (anything other than
+`--target x86_64-fortanix-unknown-sgx`) the app uses a software emulation of
+`EREPORT`/`RDRAND`/`EGETKEY` so the sealing and signing lifecycle can be tested
+and demoed on a normal machine. Use the bundled file-backed storage shim in one
+terminal:
+
+```sh
+cargo run -p sgx-app --bin storage-shim -- --file .sgx-sealed-state
+```
+
+and the app in another:
+
+```sh
+cargo run -p sgx-app
+```
+
+The shim stores the sealed blob verbatim at `--file` (default
+`.sgx-sealed-state`, gitignored) and listens on `--listen` (default
+`127.0.0.1:9100`). Restarting the app recovers the same hybrid keypair from the
+sealed state; deleting the file creates a fresh one.
+
+```sh
+cargo test -p sgx-app   # or: mise run test:sgx
+```
+
+covers seal/unseal across reboots and CPU microcode updates, tamper rejection,
+hybrid keypair persistence, and the public-key/signing socket protocol including
+verification of both signature halves.
+
+To build the real SGX backend:
+
+```sh
+rustup target add x86_64-fortanix-unknown-sgx
+cargo build -p sgx-app --target x86_64-fortanix-unknown-sgx
+```
+
 ## Witness format
 
 `circuit/spend_2x2/Prover.toml` contains the full private witness and the public
