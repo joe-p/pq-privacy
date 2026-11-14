@@ -1,5 +1,8 @@
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
 import algosdk from 'algosdk'
-import { beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { BackendType } from '@aztec-foundation/bb.js'
 import { UltraHonkVerifier } from 'algorand-ultrahonk'
 import {
@@ -10,6 +13,7 @@ import {
   buildVerificationGroup,
   circuits,
   createProver,
+  encodePublicInputs,
   fieldToHex,
   noteCommitment,
   PoolTree,
@@ -21,6 +25,7 @@ import {
   type WithdrawInputs,
 } from 'algorand-ultrahonk-sdk'
 import { PrivacyPoolClient } from '../generated/PrivacyPoolClient'
+import { encodeTeeAttestationMessage, POOL_TEE_METHODS, TeeSender, teeAttestationNote } from '../src/tee-sender'
 import {
   bootstrap,
   currentEpoch,
@@ -30,9 +35,18 @@ import {
   localnet,
   requireLocalnet,
   signerPayment,
+  teeAttestation,
   verifierKeys,
   type Account,
 } from './helpers'
+import {
+  buildSgxBinaries,
+  proveKitArtifacts,
+  REPO_ROOT,
+  SgxApp,
+  sgxToolchainAvailable,
+  type Attestation,
+} from './sgx-enclave'
 
 /**
  * A proof-backed end-to-end run of the pool.
@@ -148,6 +162,8 @@ async function submitDeposit(proof: Proof, depositAmount: bigint) {
       appClient.params.deposit({
         sender: tee,
         staticFee: 0n,
+        // The pool requires the TEE to attest to the proof's public inputs
+        note: teeAttestation(verifierTxn.txn.note),
         args: {
           zkVerifierTxn: verifierTxn,
           payment: {
@@ -307,6 +323,8 @@ describe('proof-backed pool flows', () => {
           appClient.params.spend({
             sender: tee,
             staticFee: 0n,
+            // The pool requires the TEE to attest to the proof's public inputs
+            note: teeAttestation(verifierTxn.txn.note),
             args: { zkVerifierTxn: verifierTxn, utxoOwnerChainAddressTxn: ownerAuth, rootEpochs: epochs },
           }),
         )
@@ -342,6 +360,8 @@ describe('proof-backed pool flows', () => {
           appClient.params.withdraw({
             sender: tee,
             staticFee: 0n,
+            // The pool requires the TEE to attest to the proof's public inputs
+            note: teeAttestation(verifierTxn.txn.note),
             args: {
               zkVerifierTxn: verifierTxn,
               utxoOwnerChainAddressTxn: ownerAuth,
@@ -384,6 +404,8 @@ describe('proof-backed pool flows', () => {
             appClient.params.spend({
               sender: tee,
               staticFee: 0n,
+              // The pool requires the TEE to attest to the proof's public inputs
+              note: teeAttestation(notAVerifier.txn.note),
               args: { zkVerifierTxn: notAVerifier, utxoOwnerChainAddressTxn: ownerAuth, rootEpochs: epochs },
             }),
           )
@@ -413,6 +435,8 @@ describe('proof-backed pool flows', () => {
             appClient.params.spend({
               sender: tee,
               staticFee: 0n,
+              // The pool requires the TEE to attest to the proof's public inputs
+              note: teeAttestation(verifierTxn.txn.note),
               args: { zkVerifierTxn: verifierTxn, utxoOwnerChainAddressTxn: ownerAuth, rootEpochs: epochs },
             }),
           )
@@ -442,6 +466,8 @@ describe('proof-backed pool flows', () => {
             appClient.params.spend({
               sender: tee,
               staticFee: 0n,
+              // The pool requires the TEE to attest to the proof's public inputs
+              note: teeAttestation(verifierTxn.txn.note),
               args: { zkVerifierTxn: verifierTxn, utxoOwnerChainAddressTxn: ownerAuth, rootEpochs: epochs },
             }),
           )
@@ -472,6 +498,8 @@ describe('proof-backed pool flows', () => {
             appClient.params.withdraw({
               sender: tee,
               staticFee: 0n,
+              // The pool requires the TEE to attest to the proof's public inputs
+              note: teeAttestation(verifierTxn.txn.note),
               args: {
                 zkVerifierTxn: verifierTxn,
                 utxoOwnerChainAddressTxn: ownerAuth,
@@ -489,6 +517,189 @@ describe('proof-backed pool flows', () => {
           })
           .execute(localnet.algod),
       ).rejects.toThrow(/recipient does not match the proof/)
+    },
+    TEST_TIMEOUT,
+  )
+})
+
+/** The witness file the ProveKit deposit circuit expects, built from the SDK's deposit inputs */
+function depositProverToml(inputs: DepositInputs): string {
+  return [
+    `out_owner_hash = "${inputs.outOwnerHash}"`,
+    `out_amount = ${inputs.outAmount}`,
+    `out_blinding = "${inputs.outBlinding}"`,
+    `out_owner_chain_address = "${inputs.outOwnerChainAddress}"`,
+    `utxo_leaf = "${inputs.utxoLeaf}"`,
+    `deposit_amount = ${inputs.depositAmount}`,
+    '',
+  ].join('\n')
+}
+
+/**
+ * The TEE attestation path end to end, through the enclave's real TCP socket.
+ *
+ * `./sgx-enclave` starts the `sgx-app` binary built for this machine (its mock SGX
+ * backend: the sealing and signing code is the production path, only the CPU
+ * instructions are emulated). The statement is proven twice - with ProveKit,
+ * which is what the enclave verifies before it signs, and with UltraHonk, which
+ * is what the pool's verifier transaction proves on chain - and both proofs must
+ * commit to the same public inputs. The enclave's signature is then carried by
+ * the `TeeSender` logic sig, which pins the enclave's Ed25519 key and
+ * `sha256(verifier.pkv)`.
+ *
+ * This needs `cargo`, `nargo` and `provekit-cli`, so it is skipped when they are
+ * not installed.
+ */
+describe.skipIf(!sgxToolchainAvailable())('TEE attestation over the sgx-app socket', () => {
+  const ATTESTED_DEPOSIT = 7_000_000n
+
+  let enclave: SgxApp
+  let tee: TeeSender
+  let attestedApp: PrivacyPoolClient
+  let attestedAppAddress: algosdk.Address
+  let attestedCreator: Account
+  let depositor: Account
+  let workspace: string
+  /** The public inputs of the attested statement, as the verifier's note carries them */
+  let statement: Uint8Array
+  /** What the enclave signed, and its signature over it */
+  let attestation: Attestation
+  /** The note the TEE call carries: the signature, then the public inputs it covers */
+  let attestationNote: Uint8Array
+  let attestedProof: Proof
+
+  beforeAll(async () => {
+    workspace = path.join(REPO_ROOT, 'target', 'e2e', `sgx-tee-${process.pid}`)
+    fs.rmSync(workspace, { recursive: true, force: true })
+    fs.mkdirSync(workspace, { recursive: true })
+
+    buildSgxBinaries()
+    enclave = await SgxApp.start({
+      sealedStatePath: path.join(workspace, '.sgx-sealed-state'),
+      workDir: workspace,
+    })
+
+    const deployed = await deployApp(5_000_000n)
+    attestedApp = deployed.appClient
+    attestedAppAddress = deployed.appAddress
+    attestedCreator = deployed.creator
+    depositor = await localnet.generateAccount({ fund: 200_000_000n })
+
+    // The record the enclave will attest to: one deposit note
+    const note: PoolNote = {
+      ownerSecretPreimage: FIELD('d1'),
+      amount: ATTESTED_DEPOSIT,
+      blinding: FIELD('0d1'),
+      ownerChainAddress: addressField(depositor.address.publicKey),
+    }
+    const inputs = buildDepositInputs({ note })
+
+    // Prove it with ProveKit, the backend the enclave verifies
+    const witness = path.join(workspace, 'deposit-Prover.toml')
+    fs.writeFileSync(witness, depositProverToml(inputs))
+    const provekit = proveKitArtifacts({
+      package: 'deposit',
+      out: path.join(workspace, 'provekit'),
+      proverToml: witness,
+    })
+
+    // Prove the same record with UltraHonk, for the on-chain verifier
+    attestedProof = await prover.deposit(inputs)
+    statement = encodePublicInputs('deposit', {
+      utxoLeaf: inputs.utxoLeaf,
+      depositAmount: inputs.depositAmount,
+    })
+    expect(provekit.publicInputs).toEqual(statement)
+    expect(attestedProof.publicInputs).toEqual(statement)
+
+    // The enclave verifies the ProveKit proof and signs the statement it proves
+    attestation = await enclave.verifyAndSign(provekit)
+    const verifierKeyDigest = createHash('sha256').update(provekit.verifierKey).digest()
+    expect(attestation.message).toEqual(
+      encodeTeeAttestationMessage({ verifierKeyDigest, publicInputs: statement }),
+    )
+    attestationNote = teeAttestationNote({
+      signature: attestation.ed25519Signature,
+      publicInputs: statement,
+    })
+
+    // The logic sig pins the enclave's key, the circuit's verifier key and the pool
+    tee = await TeeSender.compile(localnet.algod, {
+      ed25519PublicKey: enclave.ed25519PublicKey,
+      methods: [{ signature: POOL_TEE_METHODS.deposit, verifierKeyDigest }],
+      poolAppId: attestedApp.appId,
+    })
+    await bootstrap(
+      attestedApp,
+      attestedCreator,
+      [{ address: tee.address }],
+      [{ address: algosdk.Address.fromString(depositVerifier) }],
+    )
+  }, TEST_TIMEOUT)
+
+  afterAll(() => {
+    enclave?.stop()
+  })
+
+  it(
+    'deposits a record the enclave verified and signed',
+    async () => {
+      const { txns, verifierTxn } = await verifierGroup('deposit', attestedProof)
+
+      await composerWith(txns)
+        .addMethodCall(
+          attestedApp.params.deposit({
+            sender: tee.sender(),
+            staticFee: 0n,
+            note: attestationNote,
+            args: {
+              zkVerifierTxn: verifierTxn,
+              payment: {
+                sender: depositor,
+                receiver: attestedAppAddress.toString(),
+                amount: ATTESTED_DEPOSIT,
+                staticFee: 0n,
+              },
+            },
+          }),
+        )
+        .execute(localnet.algod)
+
+      const state = await attestedApp.state.global()
+      expect(state.keys.treeIndex).toBe(1n)
+      expect(state.keys.poolLiability).toBe(ATTESTED_DEPOSIT)
+    },
+    TEST_TIMEOUT,
+  )
+
+  it(
+    'rejects an attestation for a different statement',
+    async () => {
+      // The same enclave signature, presented with another proven deposit: the
+      // logic sig accepts it and the pool refuses to act on public inputs the
+      // enclave never signed.
+      const { txns, verifierTxn } = await verifierGroup('deposit', depositA1Proof)
+
+      await expect(
+        composerWith(txns)
+          .addMethodCall(
+            attestedApp.params.deposit({
+              sender: tee.sender(),
+              staticFee: 0n,
+              note: attestationNote,
+              args: {
+                zkVerifierTxn: verifierTxn,
+                payment: {
+                  sender: depositor,
+                  receiver: attestedAppAddress.toString(),
+                  amount: DEPOSIT_A,
+                  staticFee: 0n,
+                },
+              },
+            }),
+          )
+          .execute(localnet.algod),
+      ).rejects.toThrow(/TEE attestation covers different public inputs/)
     },
     TEST_TIMEOUT,
   )

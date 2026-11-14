@@ -4,16 +4,18 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "build": "pnpm build:contract && pnpm build:client",
+    "build": "pnpm build:contract && pnpm build:tee && pnpm build:client",
     "build:contract": "puya-ts contracts/privacy_pool.algo.ts --out-dir ../.artifacts --output-arc56 --no-output-arc32 --no-output-teal --no-output-source-map",
+    "build:tee": "puya-ts contracts/tee_sender.algo.ts --out-dir ../.artifacts/tee-sender --output-teal && node scripts/embed-tee-sender.mjs",
     "build:client": "algosdk-future .artifacts/PrivacyPool.arc56.json -o generated/PrivacyPoolClient.ts --app-client-import-path @algosdk/future --composer-import-path @algosdk/future",
-    "test": "pnpm build:client && vitest run test/privacy_pool.e2e.test.ts",
-    "test:e2e": "pnpm build:client && vitest run test/privacy_pool.e2e.test.ts",
+    "test": "pnpm build && vitest run test/privacy_pool.e2e.test.ts",
+    "test:e2e": "pnpm build && vitest run test/privacy_pool.e2e.test.ts",
+    "test:tee": "pnpm build && vitest run test/tee_attestation.test.ts test/privacy_pool.tee_sender.e2e.test.ts",
     "verify:proof": "tsx bin/verify-proof.ts",
     "localnet:start": "algokit localnet start",
     "postinstall": "pnpm --filter algorand-ultrahonk run build:dist && pnpm --dir sdk run build",
-    "test:proofs": "pnpm build:client && vitest run test/privacy_pool.proofs.e2e.test.ts",
-    "test:all": "pnpm build:client && vitest run"
+    "test:proofs": "pnpm build && vitest run test/privacy_pool.proofs.e2e.test.ts",
+    "test:all": "pnpm build && vitest run"
   },
   "keywords": [],
   "author": "",

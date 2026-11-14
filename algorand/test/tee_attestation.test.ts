@@ -1,0 +1,81 @@
+import { ABIMethod } from 'algosdk'
+import { describe, expect, it } from 'vitest'
+import {
+  encodeTeeAttestationMessage,
+  ED25519_SIGNATURE_SIZE,
+  POOL_TEE_METHODS,
+  TEE_ATTESTATION_DOMAIN,
+  teeAttestationNote,
+  WORD_SIZE,
+} from '../src/tee-sender'
+
+/**
+ * The attestation encoding is the interface with `sgx-app`: the enclave signs
+ * `provekit.rs::encode_message` and the logic sig rebuilds the same bytes. These
+ * vectors pin the layout so a change on either side cannot go unnoticed.
+ */
+describe('TEE attestation encoding', () => {
+  it('uses the enclave domain tag', () => {
+    expect(new TextDecoder().decode(TEE_ATTESTATION_DOMAIN)).toBe('pq-privacy/sgx-app/provekit-verify/v2')
+  })
+
+  it('encodes the signed statement exactly as the enclave does', () => {
+    const verifierKeyDigest = new Uint8Array(32).fill(0xab)
+    const publicInputs = new Uint8Array(64).fill(0x01)
+
+    const message = encodeTeeAttestationMessage({ verifierKeyDigest, publicInputs })
+
+    // domain || sha256(verifier.pkv) || u32be word count || public inputs
+    const expected =
+      Buffer.from('pq-privacy/sgx-app/provekit-verify/v2').toString('hex') +
+      'ab'.repeat(32) +
+      '00000002' +
+      '01'.repeat(64)
+    expect(Buffer.from(message).toString('hex')).toBe(expected)
+  })
+
+  it('encodes the word count as a big-endian uint32', () => {
+    const publicInputs = new Uint8Array(WORD_SIZE * 12)
+    const message = encodeTeeAttestationMessage({ verifierKeyDigest: new Uint8Array(32), publicInputs })
+    const countOffset = TEE_ATTESTATION_DOMAIN.length + WORD_SIZE
+    expect(Buffer.from(message.subarray(countOffset, countOffset + 4)).toString('hex')).toBe('0000000c')
+  })
+
+  it('rejects a digest or public inputs of the wrong shape', () => {
+    expect(() =>
+      encodeTeeAttestationMessage({ verifierKeyDigest: new Uint8Array(31), publicInputs: new Uint8Array(32) }),
+    ).toThrow(/verifier key digest/)
+    expect(() =>
+      encodeTeeAttestationMessage({ verifierKeyDigest: new Uint8Array(32), publicInputs: new Uint8Array(33) }),
+    ).toThrow(/multiple of 32/)
+  })
+
+  it('carries the signature before the public inputs', () => {
+    const signature = new Uint8Array(ED25519_SIGNATURE_SIZE).fill(0x7f)
+    const publicInputs = new Uint8Array(32).fill(0x02)
+
+    const note = teeAttestationNote({ signature, publicInputs })
+
+    expect(note.length).toBe(ED25519_SIGNATURE_SIZE + publicInputs.length)
+    expect(note.subarray(0, ED25519_SIGNATURE_SIZE)).toEqual(signature)
+    expect(note.subarray(ED25519_SIGNATURE_SIZE)).toEqual(publicInputs)
+    expect(() => teeAttestationNote({ signature: new Uint8Array(63), publicInputs })).toThrow(/signature/)
+  })
+
+  it('authorizes the pool methods by their ARC-4 selectors', () => {
+    // The logic sig maps a selector to the verifier-key digest of the circuit the
+    // method expects, so these signatures are what `bootstrap`ed calls carry.
+    expect(
+      Object.fromEntries(
+        Object.entries(POOL_TEE_METHODS).map(([name, signature]) => [
+          name,
+          Buffer.from(ABIMethod.fromSignature(signature).getSelector()).toString('hex'),
+        ]),
+      ),
+    ).toEqual({
+      deposit: 'c8e5f4f3',
+      spend: '9fd61e49',
+      withdraw: '6b3c87d9',
+    })
+  })
+})

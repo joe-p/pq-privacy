@@ -38,12 +38,25 @@ const WITHDRAW_WORDS: uint64 = 12;
 /** Both pool circuits spend exactly two input notes */
 const INPUT_COUNT: uint64 = 2;
 
+/**
+ * The prefix of a TEE call's note: the enclave's signature over the statement it
+ * verified. The attested public inputs follow it, so the note is
+ * `[signature][public inputs]`.
+ *
+ * Ed25519 is 64 bytes. The enclave also produces an ML-DSA-65 signature over the
+ * same statement, which will extend this prefix once the AVM can verify it.
+ */
+const TEE_SIGNATURE_SIZE: uint64 = 64;
+
 @contract({ avmVersion: 13 })
 export class PrivacyPool extends PoseidonBn254RotatingTree {
   nullifiers = BoxMap<Uint256, bytes<0>>({ keyPrefix: "n" });
 
-  // Accounts authorized to submit state-changing calls. It is supplied at bootstrap
-  // time and can be rotated by the current sender without changing ownership.
+  // Accounts authorized to submit state-changing calls, fixed when the app is
+  // bootstrapped. There is no way to add or remove one afterwards, so replacing a
+  // TEE means deploying a new app. The TEE sender is normally the `TeeSender`
+  // logic sig, whose program verifies the enclave's attestation of the public
+  // inputs each call acts on.
   teeSenders = BoxMap<Account, bytes<0>>({ keyPrefix: "s" });
 
   // The HonkVerifier logic sig addresses allowed to verify a proof in the same
@@ -143,6 +156,36 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
     );
   }
 
+  /**
+   * Assert the TEE call is accompanied by the enclave's attestation of exactly the
+   * public inputs the verifier transaction approved.
+   *
+   * The TEE sender is normally the `TeeSender` logic sig, and anyone can submit
+   * transactions from a logic sig's address. Its program re-establishes the
+   * enclave's authorization by verifying the enclave's signature over the
+   * statement `(verifier key digest, public inputs)` that it rebuilds from its own
+   * note. Verifying the signature alone is not enough: without this check a valid
+   * attestation could be replayed with public inputs the enclave never signed.
+   * Comparing them against the verifier's note closes that gap, because the
+   * verifier logic sig only approves notes it has proven.
+   *
+   * The note layout is required of every TEE sender, so a call reads the same way
+   * whether the enclave's key signed it directly or through the logic sig.
+   */
+  private assertTeeAttestation(txnFromZkVerifier: gtxn.Transaction) {
+    const attestation = Txn.note;
+
+    assert(
+      attestation.length === TEE_SIGNATURE_SIZE + txnFromZkVerifier.note.length,
+      "TEE attestation does not carry the proof's public inputs",
+    );
+    assert(
+      op.extract(attestation, TEE_SIGNATURE_SIZE, txnFromZkVerifier.note.length) ===
+        txnFromZkVerifier.note,
+      "TEE attestation covers different public inputs",
+    );
+  }
+
   /** The 32-byte public-input word at `index` of a verifier note */
   private noteWord(note: bytes, index: uint64): bytes {
     return op.extract(note, index * WORD, WORD);
@@ -200,17 +243,6 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
         ownerChainAddress,
       "owner chain address does not match txn sender",
     );
-  }
-
-  /**
-   * Rotate the authorized TEE sender. Only the current sender may hand off the
-   * role, which lets a TEE-generated account be replaced without recreating the
-   * app.
-   */
-  rotateTeeSender(newTeeSender: Account) {
-    this.assertTeeSender();
-    this.teeSenders(Txn.sender).delete();
-    this.teeSenders(newTeeSender).create();
   }
 
   /**
@@ -274,6 +306,9 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
    *
    * The inputs must all have been committed to the same owner chain address,
    * which the proof reveals as the last public input.
+   *
+   * This call's note carries the enclave's attestation of those same public
+   * inputs; see `assertTeeAttestation`.
    */
   spend(
     zkVerifierTxn: gtxn.Transaction,
@@ -282,6 +317,7 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
   ) {
     this.assertTeeSender();
     this.assertZkVerifier(zkVerifierTxn);
+    this.assertTeeAttestation(zkVerifierTxn);
 
     const note = zkVerifierTxn.note;
     assert(
@@ -337,10 +373,14 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
    * deposit proof. The proof's public inputs are read from `zkVerifierTxn`'s
    * note: the output leaf, then the deposited amount. The amount must also equal
    * the grouped payment, because that is where the funds come from.
+   *
+   * This call's note carries the enclave's attestation of those same public
+   * inputs; see `assertTeeAttestation`.
    */
   deposit(zkVerifierTxn: gtxn.Transaction, payment: gtxn.PaymentTxn) {
     this.assertTeeSender();
     this.assertZkVerifier(zkVerifierTxn);
+    this.assertTeeAttestation(zkVerifierTxn);
 
     const note = zkVerifierTxn.note;
     assert(
@@ -376,6 +416,9 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
    * The revealed recipient is bound to the `recipient` argument so the payout
    * destination is visible in the call, and the inner payment is atomic with the
    * nullifier and tree updates.
+   *
+   * This call's note carries the enclave's attestation of those same public
+   * inputs; see `assertTeeAttestation`.
    */
   withdraw(
     zkVerifierTxn: gtxn.Transaction,
@@ -385,6 +428,7 @@ export class PrivacyPool extends PoseidonBn254RotatingTree {
   ) {
     this.assertTeeSender();
     this.assertZkVerifier(zkVerifierTxn);
+    this.assertTeeAttestation(zkVerifierTxn);
 
     const note = zkVerifierTxn.note;
     assert(

@@ -6,6 +6,7 @@ import {
   fieldToHex,
   type Field,
 } from 'algorand-ultrahonk-sdk'
+import { signTeeAttestation } from '../src/tee-sender'
 import { PrivacyPoolClient } from '../generated/PrivacyPoolClient'
 
 /** LocalNet, shared by the contract test suites */
@@ -23,6 +24,35 @@ export type Account = Awaited<ReturnType<typeof localnet.generateAccount>>
 
 /** Anything with an Algorand address, such as a logic sig account */
 export type AccountLike = { address: algosdk.Address }
+
+/**
+ * The enclave key the suites sign TEE attestations with, standing in for the
+ * key `sgx-app` derives from its sealed seed.
+ *
+ * The proof-less suites use a plain account as the TEE sender, so the account's
+ * own transaction signature is what authorizes their calls and nothing checks
+ * these attestation bytes. `privacy_pool.tee_sender.e2e.test.ts` compiles the
+ * `TeeSender` logic sig with this key and verifies them for real.
+ */
+export const enclave = algosdk.generateAccount()
+
+/** A stand-in `sha256(verifier.pkv)`: the logic sig pins it, nothing else depends on it */
+export const TEST_VERIFIER_KEY_DIGEST = new Uint8Array(32).fill(0x5a)
+
+/**
+ * The note a TEE call carries: the enclave's Ed25519 signature over the public
+ * inputs, followed by the public inputs themselves.
+ */
+export function teeAttestation(
+  publicInputs: Uint8Array,
+  verifierKeyDigest: Uint8Array = TEST_VERIFIER_KEY_DIGEST,
+): Uint8Array {
+  return signTeeAttestation({
+    secretKey: enclave.sk,
+    verifierKeyDigest,
+    publicInputs,
+  })
+}
 
 export type DeployedApp = {
   creator: Account
@@ -104,7 +134,7 @@ export async function deployApp(funding = 5_000_000n): Promise<DeployedApp> {
 export async function bootstrap(
   appClient: PrivacyPoolClient,
   creator: Account,
-  teeSenders: Account[],
+  teeSenders: AccountLike[],
   zkVerifiers?: AccountLike[],
 ) {
   const verifiers = zkVerifiers ?? [await getProoflessVerifier()]
@@ -195,37 +225,6 @@ export async function verifierNoteTxn(
   })
 
   return { txn, signer: verifier.txnSigner }
-}
-
-export async function rotateTeeSender(
-  appClient: PrivacyPoolClient,
-  sender: Account,
-  newTeeSender: Account,
-  feePayer?: Account,
-) {
-  if (!feePayer) {
-    return appClient.call.rotateTeeSender({
-      sender,
-      args: { newTeeSender: newTeeSender.address.toString() },
-    })
-  }
-
-  return localnet
-    .composer()
-    .addMethodCall(
-      appClient.params.rotateTeeSender({
-        sender,
-        staticFee: 0n,
-        args: { newTeeSender: newTeeSender.address.toString() },
-      }),
-    )
-    .addPayment({
-      sender: feePayer,
-      receiver: feePayer.address.toString(),
-      amount: 0n,
-      feePercent: 1,
-    })
-    .execute(localnet.algod)
 }
 
 export async function currentEpoch(appClient: PrivacyPoolClient): Promise<bigint> {
@@ -331,10 +330,14 @@ export async function spend(
   const ownerChainAddress = params.ownerChainAddress ?? ownerChainAddressField(sender)
   const fee = params.fee ?? DEFAULT_POOL_FEE
   const authPayment = await authorizationPayment(appClient, params.ownerChainAddressSigner ?? sender)
-  const zkVerifierTxn = await verifierNoteTxn(
-    params.verifier ?? (await getProoflessVerifier()),
-    spendNote({ utxoRoots, nullifiers: params.nullifiers, utxoLeaves: params.utxoLeaves, fee, ownerChainAddress }),
-  )
+  const publicInputs = spendNote({
+    utxoRoots,
+    nullifiers: params.nullifiers,
+    utxoLeaves: params.utxoLeaves,
+    fee,
+    ownerChainAddress,
+  })
+  const zkVerifierTxn = await verifierNoteTxn(params.verifier ?? (await getProoflessVerifier()), publicInputs)
 
   return localnet
     .composer()
@@ -343,6 +346,8 @@ export async function spend(
         sender,
         // The sender may have no ALGO; the authorization payment covers the fee.
         staticFee: 0n,
+        // The pool requires the TEE to attest to the proof's public inputs
+        note: teeAttestation(publicInputs),
         args: {
           zkVerifierTxn,
           utxoOwnerChainAddressTxn: authPayment,
@@ -371,10 +376,8 @@ export async function deposit(
     verifier?: Account
   },
 ) {
-  const zkVerifierTxn = await verifierNoteTxn(
-    params.verifier ?? (await getProoflessVerifier()),
-    depositNote({ utxoLeaf: params.utxoLeaf, depositAmount: params.amount }),
-  )
+  const publicInputs = depositNote({ utxoLeaf: params.utxoLeaf, depositAmount: params.amount })
+  const zkVerifierTxn = await verifierNoteTxn(params.verifier ?? (await getProoflessVerifier()), publicInputs)
 
   return localnet
     .composer()
@@ -389,6 +392,8 @@ export async function deposit(
       appClient.params.deposit({
         sender,
         staticFee: 0n,
+        // The pool requires the TEE to attest to the proof's public inputs
+        note: teeAttestation(publicInputs),
         args: {
           zkVerifierTxn,
           payment: {
@@ -434,18 +439,16 @@ export async function withdraw(
   const fee = params.fee ?? DEFAULT_POOL_FEE
   const utxoLeaf = params.utxoLeaves[0] ?? 0n
   const authPayment = await authorizationPayment(appClient, sender)
-  const zkVerifierTxn = await verifierNoteTxn(
-    params.verifier ?? (await getProoflessVerifier()),
-    withdrawNote({
-      utxoRoots,
-      nullifiers: params.nullifiers,
-      utxoLeaf,
-      recipient: params.recipient,
-      withdrawAmount: params.amount,
-      fee,
-      ownerChainAddress,
-    }),
-  )
+  const publicInputs = withdrawNote({
+    utxoRoots,
+    nullifiers: params.nullifiers,
+    utxoLeaf,
+    recipient: params.recipient,
+    withdrawAmount: params.amount,
+    fee,
+    ownerChainAddress,
+  })
+  const zkVerifierTxn = await verifierNoteTxn(params.verifier ?? (await getProoflessVerifier()), publicInputs)
 
   return localnet
     .composer()
@@ -454,6 +457,8 @@ export async function withdraw(
         sender,
         // The sender may have no ALGO; the authorization payment covers the fee.
         staticFee: 0n,
+        // The pool requires the TEE to attest to the proof's public inputs
+        note: teeAttestation(publicInputs),
         args: {
           zkVerifierTxn,
           utxoOwnerChainAddressTxn: authPayment,

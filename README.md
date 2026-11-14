@@ -796,7 +796,6 @@ The Algorand contract in `algorand/contracts/privacy_pool.algo.ts` exposes:
 
 ```text
 bootstrap(teeSenders, zkVerifiers)
-rotateTeeSender(newTeeSender)
 deposit(zkVerifierTxn, payment)
 sealEpoch()
 spend(zkVerifierTxn, utxoOwnerChainAddressTxn, rootEpochs)
@@ -805,9 +804,15 @@ withdraw(zkVerifierTxn, utxoOwnerChainAddressTxn, rootEpochs, recipient)
 
 The authorized TEE senders are stored separately from the app creator and are
 supplied as an argument to `bootstrap`. They can be any accounts, not
-necessarily the creator. The current sender can rotate itself with
-`rotateTeeSender` without recreating the app or changing ownership. All other
-state-changing methods require the current sender.
+necessarily the creator. The set is fixed at bootstrap: there is no way to add
+or remove a sender afterwards, so replacing a TEE means deploying a new app.
+Every state-changing method requires the caller to be one of them.
+
+The TEE sender is normally the `TeeSender` logic sig in
+`algorand/contracts/tee_sender.algo.ts`, whose address is handed to `bootstrap`.
+Its program verifies the enclave's signature over the public inputs, so a call
+from that address only succeeds when the enclave attested to the statement it
+acts on (see [The TEE sender attests to the public inputs](#the-tee-sender-attests-to-the-public-inputs)).
 
 ### Proofs are checked on chain
 
@@ -873,6 +878,54 @@ distinct recipient from a sealed epoch therefore needs either the zero-hash and
 subtree boxes merged or an AVM access list; the contract tests pay the pool
 itself in that case.
 
+### The TEE sender attests to the public inputs
+
+A logic sig's address is derived from its program, so anyone can submit
+transactions from it. The `TeeSender` program therefore re-establishes the
+enclave's authorization itself: it approves a call only if the enclave signed
+the statement the call acts on.
+
+`sgx-app` verifies a ProveKit proof inside the enclave and signs this message
+(`sgx-app/src/provekit.rs::encode_message`):
+
+```text
+"pq-privacy/sgx-app/provekit-verify/v2"   domain tag
+sha256(verifier.pkv)                      32 byte digest of the circuit's key
+u32be public_input_count                  4 byte big-endian word count
+public inputs                             32 bytes per input
+```
+
+The proof is not part of the message, so the whole statement can be rebuilt on
+chain from public data. The signature travels in the note of the TEE's app call,
+followed by the public inputs it covers:
+
+```text
+note = [64 byte Ed25519 signature][32 bytes per public input]
+```
+
+The program rebuilds the message from that note and verifies it against the
+enclave's Ed25519 key, both pinned at compile time (`TMPL_ED25519_PUBKEY`). It
+also pins `sha256(verifier.pkv)` per method (`TMPL_ALLOWED_METHODS`), so an
+attestation the enclave made for one circuit cannot be reused for another, and
+the pool app id it may call or fund (`TMPL_POOL_APP_ID`).
+
+`spend`, `deposit` and `withdraw` then assert that the public inputs in the
+attestation are exactly the ones the verifier transaction approved. Without that
+comparison a valid attestation could be replayed with public inputs the enclave
+never signed, which is the one thing verifying the signature alone cannot
+prevent.
+
+Two consequences of an lsig sender:
+
+- The program only approves the three methods above plus the pool's zero-amount
+  fee-coverage payment, which can only move the TEE's balance into the pool. It
+  refuses `sealEpoch`, because the enclave signs proof statements and an epoch
+  seal is not one of them. Sealing still happens automatically when the tree
+  fills.
+- The enclave also produces an ML-DSA-65 signature over the same statement. The
+  logic sig will verify that half too once the AVM can, which lengthens the
+  attestation prefix (`TEE_SIGNATURE_SIZE` in `privacy_pool.algo.ts`).
+
 ## Notes
 
 - Use a fresh, high-entropy blinding factor for every note.
@@ -887,10 +940,10 @@ itself in that case.
 
 The Algorand contract lives in `algorand/contracts/`. Its end-to-end tests compile
 the contract to ARC-56, deploy it to AlgoKit LocalNet, and exercise bootstrap,
-deposit, spend, withdrawal, nullifier, root, sender rotation, balance, and fee
-checks through [`@algosdk/future`](https://github.com/algorandfoundation/algosdk-future-ts).
+deposit, spend, withdrawal, nullifier, root, sender authorization, balance, and
+fee checks through [`@algosdk/future`](https://github.com/algorandfoundation/algosdk-future-ts).
 
-There are two suites:
+There are three suites:
 
 - `test/privacy_pool.e2e.test.ts` exercises the contract's logic directly. Its
   calls carry hand-built public-input notes from a plain account that the test
@@ -902,6 +955,28 @@ There are two suites:
   and checks that the pool state and public balances match. It also asserts that
   an unlisted verifier, another circuit's note, a replayed nullifier and a
   substituted recipient are all rejected on chain.
+- The same file runs the attestation path against the real enclave binary, over
+  its TCP socket, when the toolchain is installed. `test/sgx-enclave.ts` starts
+  `sgx-app` (host build, mock SGX backend) plus its `storage-shim`, proves one
+  deposit statement with both backends - ProveKit, which the enclave verifies
+  before signing, and UltraHonk, which the pool's verifier transaction proves on
+  chain - and asks the enclave for its signature with `0x03`. The returned
+  message must equal the encoding rebuilt in TypeScript, and the signature is
+  then spent through the `TeeSender` logic sig in a real pool call. It also
+  checks that the same signature presented with another proven statement is
+  rejected on chain. It needs `cargo`, `nargo` and `provekit-cli`
+  (`e2e/src/bin/provekit-artifacts.rs` produces the ProveKit artifacts) and is
+  skipped when they are missing.
+- `test/privacy_pool.tee_sender.e2e.test.ts` bootstraps with the `TeeSender`
+  logic sig as the TEE sender and runs deposit, spend and withdrawal through it.
+  The enclave's key is emulated locally (`signTeeAttestation` in
+  `src/tee-sender.ts`); the logic sig itself is assembled by algod and executed
+  by the network. It also checks that forged attestations, an unpinned signing
+  key, an attestation for another circuit, public inputs the enclave never signed,
+  un-attestable methods and payments anywhere but the pool are all rejected.
+- `test/tee_attestation.test.ts` pins the attestation encoding against `sgx-app`'s
+  `encode_message` and the ARC-4 selectors the logic sig maps to verifier-key
+  digests, so a change on either side of the interface shows up as a failure.
 
 Start LocalNet once:
 
@@ -915,12 +990,14 @@ Then run the suites:
 cd algorand
 pnpm install
 pnpm test:e2e     # contract logic, no proving
-pnpm test:proofs  # proof-backed deposit -> spend -> withdrawal
-pnpm test:all     # both
+pnpm test:tee     # the TEE sender logic sig
+pnpm test:proofs  # proof-backed deposit -> spend -> withdrawal, incl. the enclave
+pnpm test:all     # all three
 ```
 
-The suites compile the contract and regenerate the typed ARC-56 client before
-running, so no separate build step is required. The generated
+The suites compile the contract, compile the `TeeSender` logic sig and
+regenerate the typed ARC-56 client before running, so no separate build step is
+required. The generated
 `generated/PrivacyPoolClient.ts` client is built with the
 [`@algosdk/typed-client-generator`](https://github.com/algorandfoundation/algosdk-future-ts/tree/main/packages/generator)
 (`algosdk-future`) CLI.
@@ -935,6 +1012,12 @@ To only produce the ARC-56 artifact:
 
 ```sh
 pnpm build:contract
+```
+
+To only compile the `TeeSender` logic sig and embed its TEAL:
+
+```sh
+pnpm build:tee
 ```
 
 To compile the contract and regenerate the typed client without running tests:

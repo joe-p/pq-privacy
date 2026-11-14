@@ -10,7 +10,6 @@ import {
   localnet,
   ownerChainAddressField,
   requireLocalnet,
-  rotateTeeSender,
   sealEpoch,
   senderKeys,
   spend,
@@ -422,23 +421,6 @@ describe("PrivacyPool e2e", () => {
     const boxes = await appClient.state.box();
     const storedNullifiers = boxes.maps.nullifiers.map((entry) => entry.key);
     expect(storedNullifiers).toEqual(expect.arrayContaining([431n, 432n]));
-  });
-
-  it("lets the current sender rotate the sender role", async () => {
-    const { appClient, creator, sender } = await deployApp();
-    await bootstrap(appClient, creator, [sender]);
-
-    expect(await senderKeys(appClient)).toEqual([sender.address.toString()]);
-
-    // The zero-balance sender hands off to the creator, with the creator
-    // sponsoring the group fee for this non-fee-covering call.
-    await rotateTeeSender(appClient, sender, creator, creator);
-    expect(await senderKeys(appClient)).toEqual([creator.address.toString()]);
-
-    const other = await localnet.generateAccount({ fund: 1_000_000n });
-    await expect(rotateTeeSender(appClient, other, sender)).rejects.toThrow(
-      /txn must be sent from authorized sender/,
-    );
   });
 
   it("rejects a fee that does not cover nullifier box storage", async () => {
