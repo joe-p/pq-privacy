@@ -40,6 +40,8 @@ Now with the local ultrahonk proof and TEE-attestation of the ProveKit verificat
 - Ultrahonk verifier lsig: Verifies the ultrahonk proof
 - Pool app: Ensures the above lsigs were called and the utxos haven't already been spent. Adds new UTXOs to the tree and updates the root.
 
+### Sequence Diagram
+
 ```mermaid
 sequenceDiagram
     actor Alice
