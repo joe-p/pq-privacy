@@ -78,6 +78,39 @@ An ECC-based SNARK framework was chosen because ProveKit proofs are too large fo
 
 ProveKit proofs are too big to verify on-chain, so we need an off-chain verifier. TEEs help minimize the trust needed in the off-chain service. See more about trust in the following section.
 
+### Secrets and Addresses
+
+An account is composed of multiple components
+
+| Secret           | Public           | PQ? | Description                                                                          |
+| ---------------- | ---------------- | --- | ------------------------------------------------------------------------------------ |
+| Spend secret key | Spend public key | No* | Signing key use to generate one-time stealth addresses                               |
+| View secret key  | View public key  | Yes | KEM key to share UTXO secrets and stealth address scalar between sender and receiver |
+| Owner preimage   | Owner hash       | Yes | Used to protect ECC-based spend keys after Q-day                                     |
+
+\* Today ed25519 stealth keys are used, which is not post-quantum. See section below for more information
+
+#### Stealth Addresses After Q-Day
+
+##### Unspent Ed25519 Stealth Addresses
+
+If ECC is broken, stealth addresses are largely still safe because they are not revealed until spend time. Additionally, the owner preimage + hash are a second PQ factor needed to spend a UTXO. The one exception is that receivers know the stealth address, thus a leaked preimage means that quantum-capable senders can spend utxos they have sent.
+
+##### Post-Quantum Stealth Addresses
+
+Stealth addresses are possible with any scheme that allows key rerandomization. Right now there are two primary groups of PQ schemes that enable re-randomization.
+
+- Dilithium (ML-DSA) variants that enable key rerandomization
+- Isogeny-based (i.e. SQISign and PRIMS) variants that enable key rerandomization
+
+These schemes, however, are not quite ready for production use today. A good summary of the blockers for Dilithium-based schemes [from blockstream](https://blog.blockstream.com/lattice-signatures-for-bitcoin):
+
+> The rerandomizable-key construction DilithiumRK turns a parent key into a child key using public information only. The report analyzes three variants, including DilithiumRKS, a variant we propose in which the derivation logic lives entirely in wallet software and the chain sees plain ML-DSA signatures under the stock verifier. None of the three is ready to deploy: two require a verifier that deviates from the standard, our DilithiumRKS still lacks a completed unforgeability proof, and all rest on a network-wide shared matrix, a convention that is formally sound under Module-LWE but concentrates the security of every key on a single instance. We argue that at this stage public-key derivation solutions based on Dilithium are a proof of concept rather than a deployable option.
+
+Isogeny-based crypto in general is still a relatively new field that needs more scrutiny before production use. This is especially true for the bespoke rerandomizaition-capable variants.
+
+Additionally, with the exception of DilithiumRKS which uses the standard Dilithium verification process (which will be supported in AVM v14), none of these scheme have AVM verification opcodes.
+
 ### Trust Assumptions
 
 > [!IMPORTANT]
