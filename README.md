@@ -46,19 +46,20 @@ Now with the local ultrahonk proof and TEE-attestation of the ProveKit verificat
 sequenceDiagram
     actor Alice
     actor Bob
-    participant Client
+    participant Client as Bob's Local Device
     participant Contracts@{ "type" : "collections" }
     participant TEE
+    Note over TEE: Generates PQ ML-DSA65 + Ed25519 keypair<br>One-time TEE attestation
     Alice->Bob: Established communication channel<br>Can be on-chain messages<br>Ideally off-chain (signal, matrix, etc.)
     loop chain follower
         Client-->Contracts: Construct utxo merkle tree
     end
-    Alice->>Bob: Encrypted utxo secrets<br>HPKE with hybrid KEM
+    Alice->>Bob: Encrypted utxo secrets<br>HPKE with PQ hybrid KEM
     Bob->>Client:  utxo secrets<br>(plaintext)
-    Note over Client: Prove ProveKit + Ultrahonk<br>Secrets never leave client
-    Client->>TEE: ProveKit Proof<br>Proof + VK + Public Signals
-    Note over TEE: Verifies ProveKit proof
-    TEE->>Client: ML-DSA65 + Ed25519 Signature<br>Attests that the VK + Proof + Signals verify
+    Note over Client: Prove ZK UTXO spends via ProveKit (PQ) + Ultrahonk (ECC)<br>Secrets never leave client
+    Client->>TEE: ProveKit Proof
+    Note over TEE: ProveKit verification
+    TEE->>Client: ML-DSA65 + Ed25519 signature<br>Attests that the proof verifies
     Client->>Contracts: App call w/ lsigs
     Note over Contracts: Verifies TEE signature<br>Verifies ultrahonk proof<br>Progresses pool state
 ```
