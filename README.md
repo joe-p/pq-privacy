@@ -14,6 +14,32 @@ Each transactions involves two ZK proofs:
 
 To transact, the client proves both SNARKs locally and then sends the proofs to a TEE. The TEE verifies the PQ ProveKit proof and returns a signature attesting to the verification. The UltraHonk proof is verified on-chain.
 
+### Walk Through
+
+#### Step One: Alice Sends Bob UTXO Secrets
+
+In order for Alice to send Bob a transaction, she must be able to transmit UTXO secrets to Bob. The secrets should be encrypted via an encrypted HPKE envelope. To do this, Alice must know Bob's public KEM key. This can be done on-chain (i.e. note field) but should ideally be done off-chain (i.e. Signal or Matrix) to reduce costs and harvest-now-decrypt-later attacks (for example if KEM is weakened).
+
+The recommended KEM is X-Wing, which is hybrid X25519 + ML-KEM (PQ). HPKE allows for flexibility if this recommendation were to ever change.
+
+#### Step Two: Bob Proves Locally
+
+Bob can decrypt the UTXO secrets and use them to generate a proof with both ProveKit and Ultrahonk. Both of these proving systems are designed to prove on edge devices, such as mobile phones and browsers. This means the secrets never need to leave their local device.
+
+In order to generate the proof, Bob's client needs to get the latest merkle tree state so a proof can be generated. This can be done locally or a external service can be used to get the latest tree state. A malciious service could send back an incorrect tree which would result in transaction failures, but never loss of funds or privacy (outside of time + IP logging).
+
+#### Step Three: TEE Attests to ProveKit Verification
+
+Bob's client now sends his ProveKit proof to the TEE service. This does NOT require transmission of any private information. The TEE will return a hybrid signature (currently Ed25519 + ML-DSA65) that attests to this verification
+
+#### Step Four: Call Algorand Contracts
+
+Now with the local ultrahonk proof and TEE-attestation of the ProveKit verification, Bob's client can call the contracts. There are three contracts involved:
+
+- TEE signature verifies lsig: Verifies the signature from the TEE to ensure the ProveKit proof verifies
+- Ultrahonk verifier lsig: Verifies the ultrahonk proof
+- Pool app: Ensures the above lsigs were called and the utxos haven't already been spent. Adds new UTXOs to the tree and updates the root.
+
 ```mermaid
 sequenceDiagram
     actor Alice
@@ -21,6 +47,7 @@ sequenceDiagram
     participant Client
     participant Contracts@{ "type" : "collections" }
     participant TEE
+    Alice->Bob: Established communication channel<br>Can be on-chain messages<br>Ideally off-chain (signal, matrix, etc.)
     loop chain follower
         Client-->Contracts: Construct utxo merkle tree
     end
@@ -34,15 +61,17 @@ sequenceDiagram
     Note over Contracts: Verifies TEE signature<br>Verifies ultrahonk proof<br>Progresses pool state
 ```
 
-### Why ProveKit
+### Key Components
+
+#### ProveKit
 
 ProveKit was chosen because it is a production-ready framework for PQ SNARKs with very fast proving times. This means it's possible to prove on edge devices without needing to rely or trust a 3rd-party proving service.
 
-### Why UltraHonk
+#### UltraHonk
 
 An ECC-based SNARK framework was chosen because ProveKit proofs are too large for blockchain verification, thus we need a blockchain-friendly SNARK framework that can be verified on-chain. This adds redundancy to ProveKit and the TEE while also removing the need to rely on the TEE for trust assumptions. UltraHonk specifically is supported by the same frontend as ProveKit, noir, and also has fast proving times supported on edge device (i.e. WASM and mobile).
 
-### Why TEE
+#### TEEs
 
 ProveKit proofs are too big to verify on-chain, so we need an off-chain verifier. TEEs help minimize the trust needed in the off-chain service. See more about trust in the following section.
 
@@ -61,9 +90,15 @@ It should be noted that even before known q-day the protocol still requires both
 
 If/when ECC is broken we can no longer trust the soundness of UltraHonk. This means a malicious proof could be used to mint tokens out of thin air. At this point, we must rely on the ProveKit proofs. Since the ProveKit verification is done in the TEE, the trust assumptions of the protocol shift to the trust assumptions of the TEE. The two parties we must trust for TEEs are the hardware manufacturers that hold the attestation keys (i.e. Intel/AMD) and anyone that has physical access to the hardware (i.e. datacenters). This specific protocol uses Phala. More information about Phala trust verification can be seen here: <https://docs.phala.com/phala-cloud/attestation/trust-center-verification>.
 
-##### TEE PQ Assumption
+##### TEE Attestation Timing
 
 It should be noted that TEE attestation today is NOT PQ-secure. The underlying assumption of this protocol is that the TEE attestation occurred prior to Q-Day. The TEE application is written in such a way that it can self-attest across reboots/firmware updates without using ECC.
+
+#### TEE Diversity
+
+To reduce trust in a single entity for TEE attestation soundness it is recommended to bootstrap the contract with multiple TEEs. This repo currently uses SGX due to accessibility and cost, but other technologies such as Intel TDX, AMD SEV-SNP, and ARM CCA can be used to reduce trust in Intel and SGX specifically.
+
+It should also be noted that Intel's next Xeon generation will have PQ TDX attestation and Intel has committed to fully PQC by 2029 ([source](https://community.intel.com/t/post-quantum-signatures-for-sgx-tdx-dcap-attestation-planned-and-when/144115/2))
 
 ## Circuits
 
