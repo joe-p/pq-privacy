@@ -2,9 +2,6 @@
 
 ## Protocol Overview
 
-> [!NOTE]
-> This section provides an overview of the end-goal state of the protocol. The protocol is a work-in-progress and not all features are implemented.
-
 This is a PQ-resilient privacy protocol that uses ZK SNARKs for preserving privacy.
 
 Each transactions involves two ZK proofs:
