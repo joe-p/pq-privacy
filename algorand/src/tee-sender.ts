@@ -1,4 +1,4 @@
-import { createPrivateKey, sign } from 'node:crypto'
+import { createHash, createPrivateKey, sign } from 'node:crypto'
 import type { ComposerSender } from '@algosdk/future'
 import type { Address, Algodv2 } from 'algosdk'
 import {
@@ -15,20 +15,23 @@ import { TEE_SENDER_TEAL } from '../generated/TeeSenderTeal'
 /**
  * The pool's TEE sender, as a logic signature.
  *
- * `sgx-app` verifies a ProveKit proof inside the enclave and signs the public
- * statement it proves with the enclave's Ed25519 key:
+ * `sgx-app` verifies a ProveKit proof inside the enclave and signs the SHA-512/256
+ * digest of the public statement it proves with the enclave's Ed25519 key:
  *
  * ```text
- * "pq-privacy/sgx-app/provekit-verify/v2"   domain tag
- * sha256(verifier.pkv)                      32 byte digest of the circuit's key
- * u32be public_input_count                  4 byte big-endian public-input count
- * public inputs                             32 bytes per input
+ * sha512_256(
+ *   "pq-privacy/sgx-app/provekit-verify/v3"   domain tag
+ *   sha256(verifier.pkv)                      32 byte digest of the circuit's key
+ *   u32be public_input_count                  4 byte big-endian public-input count
+ *   public inputs                             32 bytes per input
+ * )
  * ```
  *
  * The `TeeSender` logic sig (see `contracts/tee_sender.algo.ts`) rebuilds that
- * message and checks the signature, so its address can be handed to
- * `PrivacyPool.bootstrap` as the authorized TEE sender. The signature travels in
- * the note of the app call, followed by the public inputs it covers:
+ * message, hashes it with `sha512_256` and checks the signature over the digest,
+ * so its address can be handed to `PrivacyPool.bootstrap` as the authorized TEE
+ * sender. The signature travels in the note of the app call, followed by the
+ * public inputs it covers:
  *
  * ```text
  * note = [64 byte signature][32 bytes per public input]
@@ -39,7 +42,7 @@ import { TEE_SENDER_TEAL } from '../generated/TeeSenderTeal'
  */
 
 /** The domain tag the enclave prefixes to every statement it signs (`sgx-app/src/provekit.rs::MESSAGE_DOMAIN`) */
-export const TEE_ATTESTATION_DOMAIN = new TextEncoder().encode('pq-privacy/sgx-app/provekit-verify/v2')
+export const TEE_ATTESTATION_DOMAIN = new TextEncoder().encode('pq-privacy/sgx-app/provekit-verify/v3')
 
 /** The Ed25519 signature that prefixes an attestation note */
 export const ED25519_SIGNATURE_SIZE = 64
@@ -61,7 +64,7 @@ export const POOL_TEE_METHODS = {
   withdraw: 'withdraw(txn,txn,uint64[],address)void',
 } as const
 
-/** The message the enclave signs after verifying a proof */
+/** The message whose SHA-512/256 digest the enclave signs after verifying a proof */
 export function encodeTeeAttestationMessage(options: {
   /** `sha256` of the ProveKit verifier key the proof was verified against */
   verifierKeyDigest: Uint8Array
@@ -85,6 +88,14 @@ export function encodeTeeAttestationMessage(options: {
   return message
 }
 
+/**
+ * The SHA-512/256 digest of an attestation message: the 32 bytes the enclave
+ * signs and the logic sig recomputes with the `sha512_256` opcode.
+ */
+export function teeAttestationDigest(message: Uint8Array): Uint8Array {
+  return new Uint8Array(createHash('sha512-256').update(message).digest())
+}
+
 /** The note carrying an attestation: the signature followed by the public inputs it covers */
 export function teeAttestationNote(options: { signature: Uint8Array; publicInputs: Uint8Array }): Uint8Array {
   const { signature, publicInputs } = options
@@ -101,7 +112,7 @@ export function teeAttestationNote(options: { signature: Uint8Array; publicInput
 const PKCS8_ED25519_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex')
 
 /**
- * Sign a message with a raw Ed25519 key.
+ * Sign a digest with a raw Ed25519 key.
  *
  * `algosdk.signBytes` domain separates what it signs with "MX", which neither the
  * enclave nor `ed25519verify_bare` expects, so the raw signature is produced here
@@ -125,8 +136,9 @@ function signEd25519(message: Uint8Array, secretKey: Uint8Array): Uint8Array {
  * Sign a statement with an Ed25519 secret key, returning the attestation note a
  * TEE call carries.
  *
- * The enclave's key never leaves it, so this is for tests and local tooling that
- * emulate `sgx-app`.
+ * The signature covers `teeAttestationDigest(encodeTeeAttestationMessage(…))`,
+ * exactly as the enclave signs it. The enclave's key never leaves it, so this is
+ * for tests and local tooling that emulate `sgx-app`.
  */
 export function signTeeAttestation(options: {
   /** The Ed25519 secret key, as `algosdk` accounts carry it (seed and public key) */
@@ -135,7 +147,8 @@ export function signTeeAttestation(options: {
   publicInputs: Uint8Array
 }): Uint8Array {
   const message = encodeTeeAttestationMessage(options)
-  return teeAttestationNote({ signature: signEd25519(message, options.secretKey), publicInputs: options.publicInputs })
+  const signature = signEd25519(teeAttestationDigest(message), options.secretKey)
+  return teeAttestationNote({ signature, publicInputs: options.publicInputs })
 }
 
 /** A pool method the enclave may authorize */

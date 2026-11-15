@@ -40,8 +40,8 @@ export const enclave = algosdk.generateAccount()
 export const TEST_VERIFIER_KEY_DIGEST = new Uint8Array(32).fill(0x5a)
 
 /**
- * The note a TEE call carries: the enclave's Ed25519 signature over the public
- * inputs, followed by the public inputs themselves.
+ * The note a TEE call carries: the enclave's Ed25519 signature over the SHA-512/256
+ * digest of the attestation statement, followed by the public inputs themselves.
  */
 export function teeAttestation(
   publicInputs: Uint8Array,

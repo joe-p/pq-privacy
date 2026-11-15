@@ -13,7 +13,10 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
 mod provekit;
-use provekit::{verify_and_encode, MAX_PROOF_LEN, MAX_PUBLIC_INPUTS_LEN, MAX_VERIFIER_KEY_LEN};
+use provekit::{
+    attestation_digest, verify_and_encode, MAX_PROOF_LEN, MAX_PUBLIC_INPUTS_LEN,
+    MAX_VERIFIER_KEY_LEN,
+};
 
 const DEFAULT_STORAGE_ADDR: &str = "127.0.0.1:9100"; // Host persistence shim
 const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8080"; // Client signing socket
@@ -324,6 +327,9 @@ impl HybridKeypair {
     /// Signs the same bytes with both keys. The message is signed verbatim:
     /// no extra prefix is added, so the Ed25519 half can also authorize an
     /// Algorand transaction payload.
+    ///
+    /// Proof attestations pass `attestation_digest(&message)` here rather than
+    /// the message itself: both halves cover the 32 byte SHA-512/256 digest.
     pub fn sign(&self, msg: &[u8]) -> HybridSignature {
         let mldsa: Signature<MlDsa65> = self.mldsa.sign(msg);
         HybridSignature {
@@ -384,10 +390,13 @@ pub fn load_or_create_keypair<H: SgxHardware>(
 // 0x01                     -> [u32 len][ML-DSA-65 vk] [u32 len][Ed25519 vk]
 // 0x03 [u32 len][verifier.pkv] [u32 len][proof.np] [u32 len][public inputs]
 //                          -> [u8 status]
-//                             status 0x00: [u32 len][signed message]
+//                             status 0x00: [u32 len][attested message]
 //                                          [u32 len][ML-DSA-65 sig]
 //                                          [u32 len][Ed25519 sig]
 //                             status 0x01: [u32 len][error string]
+//
+// The returned message is the domain-separated envelope; both signatures cover
+// its SHA-512/256 digest (`provekit::attestation_digest`), not the envelope.
 
 fn write_blob(stream: &mut TcpStream, blob: &[u8]) -> io::Result<()> {
     stream.write_all(&(blob.len() as u32).to_le_bytes())?;
@@ -430,7 +439,7 @@ pub fn handle_client(mut stream: TcpStream, keys: &HybridKeypair) -> io::Result<
                 Ok(message) => {
                     stream.write_all(&[0x00])?;
                     write_blob(&mut stream, &message)?;
-                    let sig = keys.sign(&message);
+                    let sig = keys.sign(&attestation_digest(&message));
                     write_blob(&mut stream, sig.mldsa.as_slice())?;
                     write_blob(&mut stream, &sig.ed25519)?;
                 }
@@ -765,22 +774,24 @@ mod tests {
             "message must not contain the proof or any private witness data"
         );
 
-        // Both signature halves cover the returned message.
+        // Both signature halves cover the SHA-512/256 digest of the returned
+        // message, which is what the TeeSender logic sig recomputes on chain.
+        let digest = attestation_digest(message);
         let enc_vk = EncodedVk::<MlDsa65>::try_from(expected.mldsa.as_slice()).unwrap();
         let remote_vk = VerifyingKey::<MlDsa65>::decode(&enc_vk);
         let enc_sig = EncodedSignature::<MlDsa65>::try_from(mldsa_sig.as_slice()).unwrap();
         let sig = Signature::<MlDsa65>::decode(&enc_sig).unwrap();
         remote_vk
-            .verify(message, &sig)
-            .expect("ML-DSA-65 signature over the returned message");
+            .verify(&digest, &sig)
+            .expect("ML-DSA-65 signature over the message digest");
 
         let vk_bytes: [u8; 32] = expected.ed25519;
         let remote_ed_vk = Ed25519VerifyingKey::from_bytes(&vk_bytes).unwrap();
         let ed_sig_bytes: [u8; 64] = ed25519_sig.as_slice().try_into().unwrap();
         let ed_sig = Ed25519Signature::from_bytes(&ed_sig_bytes);
         remote_ed_vk
-            .verify(message, &ed_sig)
-            .expect("Ed25519 signature over the returned message");
+            .verify(&digest, &ed_sig)
+            .expect("Ed25519 signature over the message digest");
 
         // Public inputs the proof did not authorize are rejected.
         let mut wrong_inputs = public_inputs.clone();

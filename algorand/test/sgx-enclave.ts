@@ -18,11 +18,13 @@ import { fileURLToPath } from 'node:url'
  * ```text
  * 0x01                     -> [ML-DSA-65 vk][Ed25519 vk]
  * 0x03 [verifier.pkv][proof.np][public inputs]
- *                          -> 0x00 [signed message][ML-DSA-65 sig][Ed25519 sig]
+ *                          -> 0x00 [attested message][ML-DSA-65 sig][Ed25519 sig]
  *                             or 0x01 [error string]
  * ```
  *
- * where every `[...]` is a `u32le` length followed by that many bytes.
+ * where every `[...]` is a `u32le` length followed by that many bytes. Both
+ * signatures cover the SHA-512/256 digest of the returned message, not the
+ * message itself.
  */
 
 /** The repository root, resolved from this file (`algorand/test/sgx-enclave.ts`) */
@@ -106,9 +108,9 @@ export type VerifyAndSignRequest = {
   publicInputs: Uint8Array
 }
 
-/** What the enclave signed, and both signatures over it */
+/** The message the enclave attested, and both signatures over its SHA-512/256 digest */
 export type Attestation = {
-  /** The statement the enclave signed: `domain || sha256(verifier key) || u32be count || public inputs` */
+  /** The attested statement: `domain || sha256(verifier key) || u32be count || public inputs` */
   message: Uint8Array
   mldsaSignature: Uint8Array
   ed25519Signature: Uint8Array

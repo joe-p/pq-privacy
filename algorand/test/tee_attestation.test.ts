@@ -5,6 +5,7 @@ import {
   ED25519_SIGNATURE_SIZE,
   POOL_TEE_METHODS,
   TEE_ATTESTATION_DOMAIN,
+  teeAttestationDigest,
   teeAttestationNote,
   FIELD_ELEMENT_SIZE,
 } from '../src/tee-sender'
@@ -16,7 +17,7 @@ import {
  */
 describe('TEE attestation encoding', () => {
   it('uses the enclave domain tag', () => {
-    expect(new TextDecoder().decode(TEE_ATTESTATION_DOMAIN)).toBe('pq-privacy/sgx-app/provekit-verify/v2')
+    expect(new TextDecoder().decode(TEE_ATTESTATION_DOMAIN)).toBe('pq-privacy/sgx-app/provekit-verify/v3')
   })
 
   it('encodes the signed statement exactly as the enclave does', () => {
@@ -27,11 +28,29 @@ describe('TEE attestation encoding', () => {
 
     // domain || sha256(verifier.pkv) || u32be public input count || public inputs
     const expected =
-      Buffer.from('pq-privacy/sgx-app/provekit-verify/v2').toString('hex') +
+      Buffer.from('pq-privacy/sgx-app/provekit-verify/v3').toString('hex') +
       'ab'.repeat(32) +
       '00000002' +
       '01'.repeat(64)
     expect(Buffer.from(message).toString('hex')).toBe(expected)
+  })
+
+  it('hashes the statement with SHA-512/256 to produce the enclave signature input', () => {
+    // Pinned cross-language vector: `sgx-app/src/provekit.rs`
+    // (`signature_covers_the_sha512_256_digest`) asserts the same digest for the
+    // same envelope, so a mismatch in the tag, layout or hash fails on both
+    // sides. `sha512-256` is the AVM's `sha512_256`, not truncated SHA-512.
+    const message = encodeTeeAttestationMessage({
+      verifierKeyDigest: new Uint8Array(32).fill(0xaa),
+      publicInputs: new Uint8Array([...new Uint8Array(32).fill(0x11), ...new Uint8Array(32).fill(0x22)]),
+    })
+
+    const digest = teeAttestationDigest(message)
+
+    expect(digest.length).toBe(32)
+    expect(Buffer.from(digest).toString('hex')).toBe(
+      '83ca86512931d34a921ee0639a8ba491adccd1fba3236085e9d5a520e5086827',
+    )
   })
 
   it('encodes the public input count as a big-endian uint32', () => {

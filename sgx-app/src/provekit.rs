@@ -13,13 +13,21 @@
 //! key they expect; otherwise a caller could ask the enclave to verify against
 //! a key for an unrelated (or trivial) circuit.
 //!
-//! The signed message is a domain-separated envelope over only public data:
+//! The signed message is a domain-separated envelope over only public data, and
+//! the enclave signs its **SHA-512/256 digest** rather than the envelope itself:
 //!
 //! ```text
-//! "pq-privacy/sgx-app/provekit-verify/v2"
-//! sha256(verifier.pkv)
-//! u32be public_input_count || public inputs (32 bytes each)
+//! sha512_256(
+//!     "pq-privacy/sgx-app/provekit-verify/v3"
+//!     sha256(verifier.pkv)
+//!     u32be public_input_count || public inputs (32 bytes each)
+//! )
 //! ```
+//!
+//! Signing the 32 byte digest keeps the signed input fixed-size however large
+//! the public statement grows, and lets an on-chain verifier hash the rebuilt
+//! envelope with a single `sha512_256` opcode. The digest preimage still carries
+//! the domain tag, so signatures stay domain separated.
 //!
 //! The proof bytes are deliberately not part of the signed message. The enclave
 //! verifies the proof off-chain and then attests to the public statement it
@@ -32,12 +40,12 @@ use {
     ark_ff::{BigInteger, PrimeField},
     provekit_common::{file, FieldElement, NoirProof, Verifier},
     provekit_verifier::Verify,
-    sha2::{Digest, Sha256},
+    sha2::{Digest, Sha256, Sha512_256},
     std::io::Read,
 };
 
 /// Domain tag for the message signed after successful verification.
-pub const MESSAGE_DOMAIN: &[u8] = b"pq-privacy/sgx-app/provekit-verify/v2";
+pub const MESSAGE_DOMAIN: &[u8] = b"pq-privacy/sgx-app/provekit-verify/v3";
 
 /// Maximum accepted serialized verifier key size on the wire (4 MiB).
 pub const MAX_VERIFIER_KEY_LEN: usize = 4 * 1024 * 1024;
@@ -59,10 +67,10 @@ const PROVEKIT_FILE_HEADER_LEN: usize = 20;
 
 /// Verify a serialized ProveKit proof against a caller-supplied verifier key.
 ///
-/// On success, returns the domain-separated message to sign with the enclave's
-/// hybrid key. The message contains only the verifier-key digest and the
-/// proof's public inputs. The caller must sign the returned bytes and return
-/// both the message and signatures to the client.
+/// On success, returns the domain-separated message whose digest the enclave
+/// signs. The message contains only the verifier-key digest and the proof's
+/// public inputs. The caller must sign `attestation_digest(&message)` with the
+/// hybrid key and return both the message and signatures to the client.
 pub fn verify_and_encode(
     verifier_key: &[u8],
     proof_bytes: &[u8],
@@ -151,7 +159,17 @@ pub fn verify_and_encode(
     Ok(encode_message(&key_digest, &supplied_elements))
 }
 
-/// Encode the canonical message signed after a successful verification.
+/// SHA-512/256 digest of an encoded message: the bytes both signatures cover.
+///
+/// The Algorand logic sig recomputes this digest with `sha512_256` and calls
+/// `ed25519verify_bare` over it, so this must stay SHA-512/256 - not SHA-256,
+/// and not truncated SHA-512.
+pub fn attestation_digest(message: &[u8]) -> [u8; 32] {
+    Sha512_256::digest(message).into()
+}
+
+/// Encode the canonical message whose digest is signed after a successful
+/// verification.
 fn encode_message(key_digest: &[u8; 32], public_inputs: &[[u8; 32]]) -> Vec<u8> {
     let capacity = MESSAGE_DOMAIN.len() + key_digest.len() + 4 + public_inputs.len() * 32;
 
@@ -239,6 +257,26 @@ mod tests {
 
         let changed = encode_message(&[0xBBu8; 32], &public_inputs);
         assert_ne!(message, changed);
+    }
+
+    #[test]
+    fn signature_covers_the_sha512_256_digest() {
+        // Pinned cross-language vector: `algorand/test/tee_attestation.test.ts`
+        // asserts the same digest for the same envelope, so a mismatch in the
+        // domain tag, layout or hash function fails on both sides.
+        let message = encode_message(&[0xAAu8; 32], &[[0x11u8; 32], [0x22u8; 32]]);
+        let digest = attestation_digest(&message);
+
+        assert_eq!(
+            to_hex(&digest),
+            "83ca86512931d34a921ee0639a8ba491adccd1fba3236085e9d5a520e5086827",
+            "digest vector changed: sgx-app and the TeeSender logic sig disagree"
+        );
+        assert_ne!(digest, attestation_digest(b""));
+    }
+
+    fn to_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
     #[test]

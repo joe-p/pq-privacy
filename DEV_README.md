@@ -574,7 +574,7 @@ tiny TCP protocol:
 0x03 [u32 len][verifier.pkv] [u32 len][proof.np] [u32 len][public inputs]
                          -> [u8 status]
                             status 0x00:
-                              [u32 len][signed message]
+                              [u32 len][attested message]
                               [u32 len][ML-DSA-65 sig, 3309]
                               [u32 len][Ed25519 sig, 64]
                             status 0x01:
@@ -584,8 +584,9 @@ tiny TCP protocol:
 `0x03` is the ProveKit verification command. It decodes the caller-supplied
 `verifier.pkv`, decodes the `proof.np` bytes, checks that the proof's embedded
 public inputs exactly match the supplied public inputs, and runs the ProveKit
-verifier. Only then does it sign the returned message with both halves of the
-hybrid key. On verification failure it returns status `0x01` and no signature.
+verifier. Only then does it sign the SHA-512/256 digest of the returned message
+with both halves of the hybrid key. On verification failure it returns status
+`0x01` and no signature.
 
 `public inputs` are the proof's public inputs as concatenated **32-byte
 big-endian** field elements (the same layout used by `proving::public_inputs`
@@ -594,19 +595,29 @@ count, and non-canonical field elements are rejected rather than reduced.
 Private witness signals are never sent to the enclave, compared, or included in
 the signed message.
 
-The signed message is a domain-separated envelope over public data only:
+The signed message is a domain-separated envelope over public data only, and the
+enclave signs its **SHA-512/256 digest** rather than the envelope itself:
 
 ```text
-"pq-privacy/sgx-app/provekit-verify/v2"
-sha256(verifier.pkv)
-u32be public_input_count || public inputs (32 bytes each)
+sha512_256(
+    "pq-privacy/sgx-app/provekit-verify/v3"
+    sha256(verifier.pkv)
+    u32be public_input_count || public inputs (32 bytes each)
+)
 ```
 
+Signing the 32 byte digest keeps the enclave's signature input fixed-size no
+matter how large the public statement grows, and lets a verifier hash the rebuilt
+envelope with a single `sha512_256` opcode. The domain tag stays inside the
+digest preimage, so signatures remain domain separated.
+
 The proof bytes are deliberately **not** in the signed message. The enclave
-verifies the proof off-chain and then signs the public statement it proves. An
-Algorand contract can therefore rebuild the signed message from the public
-inputs in the app call and verify the signature, without carrying the proof or
-revealing any private witness signals.
+verifies the proof off-chain and then signs the digest of the public statement it
+proves. An Algorand contract can therefore rebuild the envelope from the public
+inputs in the app call, hash it and verify the signature, without carrying the
+proof or revealing any private witness signals. The `0x03` response still
+returns the whole envelope, so a client can check its contents directly; the
+signatures cover `sha512_256(envelope)`.
 
 Because the verifier key is supplied by the caller, the enclave does not decide
 which circuit is valid. The signature instead attests that _this_ public
@@ -614,13 +625,13 @@ statement was proven under _this_ key. A relying party must pin the expected
 `sha256(verifier.pkv)` value and reject any signature whose message contains a
 different digest; otherwise a caller could ask the enclave to verify against a
 key for an unrelated (or trivial) circuit. A relying party should also verify
-both signature halves over the returned message.
+both signature halves over the returned digest.
 
-Both signatures over `0x03` cover the same message bytes, and no prefix is added
-beyond the signed envelope above. This is a hybrid signature only if the relying
-party verifies **both** and rejects when either fails: an on-chain verifier that accepts only the Ed25519
-half still has pre-quantum security, and one that accepts only ML-DSA-65 still
-relies on the TEE. Each scheme seed is a separately labelled SHA-512 expansion
+Both signatures over `0x03` cover the same bytes - the SHA-512/256 digest of the
+envelope above - and no prefix is added beyond it. This is a hybrid signature
+only if the relying party verifies **both** and rejects when either fails: an
+on-chain verifier that accepts only the Ed25519 half still has pre-quantum
+security, and one that accepts only ML-DSA-65 still relies on the TEE. Each scheme seed is a separately labelled SHA-512 expansion
 of the master seed (`pq-privacy/sgx-app/mldsa65/v1` and
 `pq-privacy/sgx-app/ed25519/v1`), so the two private keys are independent,
 neither is the master seed, and neither reveals the other.
@@ -639,8 +650,8 @@ of the response so clients can pin the key they expect.
 
 This means the trust model is explicit: the enclave verifies the proof against
 whatever key the caller supplies, and the signature says which key was used.
-The caller or on-chain contract must compare the digest in the signed message
-with the digest of the expected circuit key
+The caller or on-chain contract must compare the key digest inside the attested
+message with the digest of the expected circuit key
 (`artifacts/provekit/<circuit>/verifier.pkv`).
 
 ### Running without SGX hardware
@@ -858,26 +869,31 @@ transactions from it. The `TeeSender` program therefore re-establishes the
 enclave's authorization itself: it approves a call only if the enclave signed
 the statement the call acts on.
 
-`sgx-app` verifies a ProveKit proof inside the enclave and signs this message
-(`sgx-app/src/provekit.rs::encode_message`):
+`sgx-app` verifies a ProveKit proof inside the enclave and signs the SHA-512/256
+digest of this message (`sgx-app/src/provekit.rs::encode_message` and
+`attestation_digest`):
 
 ```text
-"pq-privacy/sgx-app/provekit-verify/v2"   domain tag
-sha256(verifier.pkv)                      32 byte digest of the circuit's key
-u32be public_input_count                  4 byte big-endian public-input count
-public inputs                             32 bytes per input
+sha512_256(
+  "pq-privacy/sgx-app/provekit-verify/v3"   domain tag
+  sha256(verifier.pkv)                      32 byte digest of the circuit's key
+  u32be public_input_count                  4 byte big-endian public-input count
+  public inputs                             32 bytes per input
+)
 ```
 
 The proof is not part of the message, so the whole statement can be rebuilt on
-chain from public data. The signature travels in the note of the TEE's app call,
-followed by the public inputs it covers:
+chain from public data, and the signature input is a fixed 32 bytes. The
+signature travels in the note of the TEE's app call, followed by the public
+inputs it covers:
 
 ```text
 note = [64 byte Ed25519 signature][32 bytes per public input]
 ```
 
-The program rebuilds the message from that note and verifies it against the
-enclave's Ed25519 key, both pinned at compile time (`TMPL_ED25519_PUBKEY`). It
+The program rebuilds the message from that note, hashes it with `sha512_256` and
+verifies the signature over the digest against the enclave's Ed25519 key, both
+pinned at compile time (`TMPL_ED25519_PUBKEY`). It
 also pins `sha256(verifier.pkv)` per method (`TMPL_ALLOWED_METHODS`), so an
 attestation the enclave made for one circuit cannot be reused for another, and
 the pool app id it may call or fund (`TMPL_POOL_APP_ID`).
@@ -896,7 +912,7 @@ Two consequences of an lsig sender:
   and an epoch seal is not one of them. Sealing still happens automatically when
   the tree fills; an operator that needs to seal a partial epoch has to be
   allowlisted as a TEE sender in its own right.
-- The enclave also produces an ML-DSA-65 signature over the same statement. The
+- The enclave also produces an ML-DSA-65 signature over the same digest. The
   logic sig will verify that half too once the AVM can, which lengthens the
   attestation prefix (`TEE_SIGNATURE_SIZE` in `privacy_pool.algo.ts`).
 

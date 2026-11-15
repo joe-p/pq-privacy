@@ -23,33 +23,37 @@ import {
  * statement the call acts on.
  *
  * The enclave (`sgx-app`, command `0x03`) verifies a ProveKit proof and then
- * signs this message (see `provekit.rs::encode_message`):
+ * signs the SHA-512/256 digest of this message (see
+ * `provekit.rs::encode_message` and `provekit.rs::attestation_digest`):
  *
  * ```text
- * "pq-privacy/sgx-app/provekit-verify/v2"   domain tag
- * sha256(verifier.pkv)                      32 byte digest of the circuit's key
- * u32be public_input_count                  4 byte big-endian public-input count
- * public inputs                             32 bytes per input
+ * sha512_256(
+ *   "pq-privacy/sgx-app/provekit-verify/v3"   domain tag
+ *   sha256(verifier.pkv)                      32 byte digest of the circuit's key
+ *   u32be public_input_count                  4 byte big-endian public-input count
+ *   public inputs                             32 bytes per input
+ * )
  * ```
  *
  * The proof itself is not signed, so the whole message can be rebuilt on chain
- * from public data. The signature is carried in the note of the tee's
- * application call, followed by a copy of the public inputs:
+ * from public data, and the enclave's signature input stays 32 bytes no matter
+ * how large the public statement is. The signature is carried in the note of
+ * the tee's application call, followed by a copy of the public inputs:
  *
  * ```text
  * note = [64 byte Ed25519 signature][32 bytes per public input]
  * ```
  *
- * The program rebuilds the message from that note and verifies the signature
- * against the enclave's pinned Ed25519 key. The pool additionally asserts that
- * the public inputs in the note are the ones the grouped verifier transaction
- * approved, which is what stops an attestation from being replayed against
- * different public inputs.
+ * The program rebuilds the message from that note, hashes it with `sha512_256`
+ * and verifies the signature over that digest against the enclave's pinned
+ * Ed25519 key. The pool additionally asserts that the public inputs in the note
+ * are the ones the grouped verifier transaction approved, which is what stops
+ * an attestation from being replayed against different public inputs.
  *
- * `MESSAGE_DOMAIN` and the message layout must stay in sync with `sgx-app`. The
- * enclave also produces an ML-DSA-65 signature per statement; that half will be
- * verified here (and will lengthen the attestation prefix) once the AVM exposes
- * ML-DSA verification.
+ * `MESSAGE_DOMAIN`, the message layout and the `sha512_256` digest must stay in
+ * sync with `sgx-app`. The enclave also produces an ML-DSA-65 signature per
+ * statement; that half will be verified here (and will lengthen the attestation
+ * prefix) once the AVM exposes ML-DSA verification.
  *
  * Template variables:
  *  - `TMPL_ED25519_PUBKEY`: the enclave's Ed25519 public key (32 bytes).
@@ -116,13 +120,18 @@ export class TeeSender extends LogicSig {
     const publicInputs = op.extract(note, ED25519_SIGNATURE_SIZE);
     const publicInputCount: uint64 = publicInputsLength / FIELD_ELEMENT_SIZE;
 
-    // Rebuild the exact message the enclave signed from public data only
+    // Rebuild the exact message whose digest the enclave signed, from public
+    // data only
     const message = MESSAGE_DOMAIN.concat(verifierKeyDigest)
       .concat(op.extract(op.itob(publicInputCount), 4, 4))
       .concat(publicInputs);
 
     assert(
-      op.ed25519verifyBare(message, signature, enclavePublicKey()),
+      op.ed25519verifyBare(
+        op.sha512_256(message),
+        signature,
+        enclavePublicKey(),
+      ),
       "TEE attestation signature is invalid",
     );
     return true;
@@ -131,7 +140,7 @@ export class TeeSender extends LogicSig {
 
 /** Domain tag the enclave prefixes to every statement it signs (`sgx-app/src/provekit.rs::MESSAGE_DOMAIN`) */
 const MESSAGE_DOMAIN = Bytes.fromHex(
-  "70712d707269766163792f7367782d6170702f70726f76656b69742d7665726966792f7632", // pq-privacy/sgx-app/provekit-verify/v2
+  "70712d707269766163792f7367782d6170702f70726f76656b69742d7665726966792f7633", // pq-privacy/sgx-app/provekit-verify/v3
 );
 
 /** The Ed25519 signature prefix of an attestation note */
