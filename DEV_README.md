@@ -570,7 +570,6 @@ tiny TCP protocol:
 
 ```text
 0x01                     -> [u32 len][ML-DSA-65 vk, 1952] [u32 len][Ed25519 vk, 32]
-0x02 [u32 len][message]  -> [u32 len][ML-DSA-65 sig, 3309] [u32 len][Ed25519 sig, 64]
 0x03 [u32 len][verifier.pkv] [u32 len][proof.np] [u32 len][public inputs]
                          -> [u8 status]
                             status 0x00:
@@ -616,10 +615,9 @@ different digest; otherwise a caller could ask the enclave to verify against a
 key for an unrelated (or trivial) circuit. A relying party should also verify
 both signature halves over the returned message.
 
-Both signatures over `0x02` cover the same raw message bytes (no extra prefix is
-added, so the Ed25519 half can also authorize an Algorand transaction payload).
-This is a hybrid signature only if the relying party verifies **both** and
-rejects when either fails: an on-chain verifier that accepts only the Ed25519
+Both signatures over `0x03` cover the same message bytes, and no prefix is added
+beyond the signed envelope above. This is a hybrid signature only if the relying
+party verifies **both** and rejects when either fails: an on-chain verifier that accepts only the Ed25519
 half still has pre-quantum security, and one that accepts only ML-DSA-65 still
 relies on the TEE. Each scheme seed is a separately labelled SHA-512 expansion
 of the master seed (`pq-privacy/sgx-app/mldsa65/v1` and

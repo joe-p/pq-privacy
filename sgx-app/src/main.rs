@@ -19,7 +19,6 @@ const DEFAULT_STORAGE_ADDR: &str = "127.0.0.1:9100"; // Host persistence shim
 const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8080"; // Client signing socket
 const HEADER_LEN: usize = 82; // 16 cpusvn + 2 isvsvn + 32 keyid + 16 attr + 4 misc + 12 nonce
 const MAX_SEALED_BLOB_LEN: usize = HEADER_LEN + 32 + 16; // seed + AES-GCM tag
-const MAX_SIGN_MESSAGE_LEN: usize = 1_048_576;
 
 /// Hardware security metadata recorded when sealing and verified on unseal.
 #[derive(Clone, Debug)]
@@ -383,7 +382,6 @@ pub fn load_or_create_keypair<H: SgxHardware>(
 // ============================================================================
 //
 // 0x01                     -> [u32 len][ML-DSA-65 vk] [u32 len][Ed25519 vk]
-// 0x02 [u32 len][message]  -> [u32 len][ML-DSA-65 sig] [u32 len][Ed25519 sig]
 // 0x03 [u32 len][verifier.pkv] [u32 len][proof.np] [u32 len][public inputs]
 //                          -> [u8 status]
 //                             status 0x00: [u32 len][signed message]
@@ -423,14 +421,6 @@ pub fn handle_client(mut stream: TcpStream, keys: &HybridKeypair) -> io::Result<
             write_blob(&mut stream, pk.mldsa.as_slice())?;
             write_blob(&mut stream, &pk.ed25519)?;
         }
-        0x02 => {
-            // Read [u32 len][msg] (capped at 1 MB) and return both signatures.
-            let msg = read_blob(&mut stream, MAX_SIGN_MESSAGE_LEN, "message")?;
-
-            let sig = keys.sign(&msg);
-            write_blob(&mut stream, sig.mldsa.as_slice())?;
-            write_blob(&mut stream, &sig.ed25519)?;
-        }
         0x03 => {
             let verifier_key = read_blob(&mut stream, MAX_VERIFIER_KEY_LEN, "verifier key")?;
             let proof = read_blob(&mut stream, MAX_PROOF_LEN, "proof")?;
@@ -461,8 +451,8 @@ pub fn handle_client(mut stream: TcpStream, keys: &HybridKeypair) -> io::Result<
 }
 
 /// Loads (or creates and seals) the enclave signing keys, then serves the
-/// `0x01` (public keys), `0x02` (sign) and `0x03` (verify proof + sign)
-/// commands until the listener fails.
+/// `0x01` (public keys) and `0x03` (verify proof + sign) commands until the
+/// listener fails.
 pub fn run_server<H: SgxHardware>(hw: &H, storage_addr: &str, listen_addr: &str) -> io::Result<()> {
     let keys = load_or_create_keypair(hw, storage_addr)?;
 
@@ -646,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn test_signing_socket_vk_and_sign() {
+    fn test_signing_socket_public_keys() {
         let keys = HybridKeypair {
             mldsa: SigningKey::<MlDsa65>::from_seed(&B32::from([0x11u8; 32])),
             ed25519: Ed25519SigningKey::from_bytes(&[0x22u8; 32]),
@@ -671,36 +661,15 @@ mod tests {
         assert_eq!(mldsa_vk.len(), 1952);
         assert_eq!(ed25519_vk, expected.ed25519);
 
-        // 0x02: sign a message with both keys.
-        let msg = b"transaction digest";
+        // The removed sign-any-message command is now rejected as unknown.
         let mut s = TcpStream::connect(addr).unwrap();
         s.write_all(&[0x02]).unwrap();
-        s.write_all(&(msg.len() as u32).to_le_bytes()).unwrap();
-        s.write_all(msg).unwrap();
-        let mldsa_sig = read_blob(&mut s);
-        let ed25519_sig = read_blob(&mut s);
-        assert_eq!(mldsa_sig.len(), 3309);
-        assert_eq!(ed25519_sig.len(), 64);
-
-        // ML-DSA-65 half.
-        let enc_vk = EncodedVk::<MlDsa65>::try_from(mldsa_vk.as_slice()).unwrap();
-        let remote_vk = VerifyingKey::<MlDsa65>::decode(&enc_vk);
-        let enc_sig = EncodedSignature::<MlDsa65>::try_from(mldsa_sig.as_slice()).unwrap();
-        let sig = Signature::<MlDsa65>::decode(&enc_sig).unwrap();
-        remote_vk
-            .verify(msg, &sig)
-            .expect("ML-DSA-65 signature must verify");
-        assert!(remote_vk.verify(b"other message", &sig).is_err());
-
-        // Ed25519 half.
-        let vk_bytes: [u8; 32] = ed25519_vk.as_slice().try_into().unwrap();
-        let remote_ed_vk = Ed25519VerifyingKey::from_bytes(&vk_bytes).unwrap();
-        let ed_sig_bytes: [u8; 64] = ed25519_sig.as_slice().try_into().unwrap();
-        let ed_sig = Ed25519Signature::from_bytes(&ed_sig_bytes);
-        remote_ed_vk
-            .verify(msg, &ed_sig)
-            .expect("Ed25519 signature must verify");
-        assert!(remote_ed_vk.verify(b"other message", &ed_sig).is_err());
+        let mut buf = [0u8; 1];
+        assert_eq!(
+            s.read(&mut buf).unwrap(),
+            0,
+            "0x02 must no longer be accepted"
+        );
     }
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {

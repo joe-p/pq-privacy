@@ -17,7 +17,6 @@ import { fileURLToPath } from 'node:url'
  *
  * ```text
  * 0x01                     -> [ML-DSA-65 vk][Ed25519 vk]
- * 0x02 [message]           -> [ML-DSA-65 sig][Ed25519 sig]
  * 0x03 [verifier.pkv][proof.np][public inputs]
  *                          -> 0x00 [signed message][ML-DSA-65 sig][Ed25519 sig]
  *                             or 0x01 [error string]
@@ -271,21 +270,6 @@ export class SgxApp {
     } catch (error) {
       stopStorage()
       throw error
-    }
-  }
-
-  /** Sign an arbitrary message with both keys. The enclave does this without verifying a proof. */
-  async sign(message: Uint8Array): Promise<Omit<Attestation, 'message'>> {
-    const connection = await Connection.connect(this.listenPort)
-    try {
-      connection.write(0x02)
-      await connection.writeBlob(message)
-      return {
-        mldsaSignature: await connection.readBlob(),
-        ed25519Signature: await connection.readBlob(),
-      }
-    } finally {
-      connection.close()
     }
   }
 
