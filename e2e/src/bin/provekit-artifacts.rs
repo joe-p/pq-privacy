@@ -6,8 +6,8 @@
 //! UltraHonk for the on-chain verifier.
 //!
 //! This prints one JSON object on stdout: the two artifact paths and the proof's
-//! public inputs as 32-byte big-endian words, concatenated as hex. Progress and
-//! errors go to stderr.
+//! public inputs as 32-byte big-endian field elements, concatenated as hex.
+//! Progress and errors go to stderr.
 //!
 //! Usage:
 //!   cargo run -p e2e --bin provekit-artifacts -- \
@@ -57,10 +57,10 @@ fn parse_args() -> anyhow::Result<Options> {
     })
 }
 
-fn hex(words: &[[u8; 32]]) -> String {
-    let mut out = String::with_capacity(words.len() * 64);
-    for word in words {
-        for byte in word {
+fn hex(elements: &[[u8; 32]]) -> String {
+    let mut out = String::with_capacity(elements.len() * 64);
+    for element in elements {
+        for byte in element {
             let _ = write!(out, "{byte:02x}");
         }
     }

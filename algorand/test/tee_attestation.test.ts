@@ -6,7 +6,7 @@ import {
   POOL_TEE_METHODS,
   TEE_ATTESTATION_DOMAIN,
   teeAttestationNote,
-  WORD_SIZE,
+  FIELD_ELEMENT_SIZE,
 } from '../src/tee-sender'
 
 /**
@@ -25,7 +25,7 @@ describe('TEE attestation encoding', () => {
 
     const message = encodeTeeAttestationMessage({ verifierKeyDigest, publicInputs })
 
-    // domain || sha256(verifier.pkv) || u32be word count || public inputs
+    // domain || sha256(verifier.pkv) || u32be public input count || public inputs
     const expected =
       Buffer.from('pq-privacy/sgx-app/provekit-verify/v2').toString('hex') +
       'ab'.repeat(32) +
@@ -34,10 +34,10 @@ describe('TEE attestation encoding', () => {
     expect(Buffer.from(message).toString('hex')).toBe(expected)
   })
 
-  it('encodes the word count as a big-endian uint32', () => {
-    const publicInputs = new Uint8Array(WORD_SIZE * 12)
+  it('encodes the public input count as a big-endian uint32', () => {
+    const publicInputs = new Uint8Array(FIELD_ELEMENT_SIZE * 12)
     const message = encodeTeeAttestationMessage({ verifierKeyDigest: new Uint8Array(32), publicInputs })
-    const countOffset = TEE_ATTESTATION_DOMAIN.length + WORD_SIZE
+    const countOffset = TEE_ATTESTATION_DOMAIN.length + FIELD_ELEMENT_SIZE
     expect(Buffer.from(message.subarray(countOffset, countOffset + 4)).toString('hex')).toBe('0000000c')
   })
 

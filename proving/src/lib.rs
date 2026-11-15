@@ -21,7 +21,7 @@ pub use {
     artifacts::Artifacts,
     backend::{Backend, BackendKind},
     pk::ProveKitBackend,
-    public_inputs::{expected_public_inputs, format_words, read_public_inputs},
+    public_inputs::{expected_public_inputs, format_field_elements, read_public_inputs},
     toolchain::ToolchainStatus,
     uh::UltraHonkBackend,
     ultrahonk::{discover_packages, repo_root, select_packages, Package, VerificationRejected},

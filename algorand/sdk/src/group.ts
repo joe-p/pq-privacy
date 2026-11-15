@@ -12,7 +12,7 @@ export type BuildVerificationGroupOptions = {
   verificationKey: Uint8Array
   /** The proof bytes */
   proof: Uint8Array
-  /** The public inputs as concatenated 32-byte big-endian words */
+  /** The public inputs as concatenated 32-byte big-endian field elements */
   publicInputs: Uint8Array
   /** The account paying the group's fees */
   feePayer: ComposerSender
@@ -56,7 +56,7 @@ export async function buildVerificationGroup(
     const expected = publicInputCountFromVerificationKey(options.verificationKey)
     if (options.publicInputs.length !== expected * 32) {
       throw new PublicInputsLengthError(
-        `public inputs are ${options.publicInputs.length} bytes, but the verification key declares ${expected} words`,
+        `public inputs are ${options.publicInputs.length} bytes, but the verification key declares ${expected} field elements`,
       )
     }
   }

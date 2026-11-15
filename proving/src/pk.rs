@@ -214,7 +214,12 @@ impl ProveKitBackend {
     pub fn public_inputs(&self, artifacts: &Artifacts) -> Result<Vec<[u8; 32]>> {
         let proof: NoirProof = read(&artifacts.proof)
             .with_context(|| format!("reading proof {}", artifacts.proof.display()))?;
-        Ok(proof.public_inputs.0.iter().map(field_to_word).collect())
+        Ok(proof
+            .public_inputs
+            .0
+            .iter()
+            .map(field_element_bytes)
+            .collect())
     }
 
     pub fn tamper_public_inputs(&self, artifacts: &Artifacts) -> Result<Artifacts> {
@@ -258,12 +263,12 @@ impl ProveKitBackend {
     }
 }
 
-fn field_to_word(value: &FieldElement) -> [u8; 32] {
+fn field_element_bytes(value: &FieldElement) -> [u8; 32] {
     let bytes = value.into_bigint().to_bytes_be();
     debug_assert!(bytes.len() <= 32);
-    let mut word = [0u8; 32];
-    word[32 - bytes.len()..].copy_from_slice(&bytes);
-    word
+    let mut element = [0u8; 32];
+    element[32 - bytes.len()..].copy_from_slice(&bytes);
+    element
 }
 
 fn resolve_tool(explicit: Option<OsString>, default: &str, fallback: Option<PathBuf>) -> PathBuf {

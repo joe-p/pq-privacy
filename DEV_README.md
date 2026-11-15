@@ -412,8 +412,9 @@ const { group, verifierAddress } = await buildVerificationGroup({
 ```
 
 Proofs are `{ proof: Uint8Array, publicInputs: Uint8Array }`, with public inputs
-as concatenated 32-byte big-endian words. `verifyLocal` is a fast pre-submit
-check; the security check is executing the verification group on chain, where
+as concatenated 32-byte big-endian field elements. `verifyLocal` is a fast
+pre-submit check; the security check is executing the verification group on
+chain, where
 `rejectionReason(error)` distinguishes a verifier assert from an
 infrastructure failure.
 
@@ -493,8 +494,8 @@ The on-chain suite runs five cases per circuit:
    agrees.
 2. A proof with a flipped bit in the W1 commitment is rejected with
    `SumcheckFailed`.
-3. A public-input file with a flipped bit in its first word is rejected with
-   `SumcheckFailed`.
+3. A public-input file with a flipped bit in its first field element is
+   rejected with `SumcheckFailed`.
 4. The proof is rejected under another circuit's verification key. Rotating
    deposit -> spend and withdraw -> deposit changes the proof length and yields
    `ProofLengthWrong`; spend -> withdraw keeps the same `logN` and yields
@@ -587,11 +588,11 @@ verifier. Only then does it sign the returned message with both halves of the
 hybrid key. On verification failure it returns status `0x01` and no signature.
 
 `public inputs` are the proof's public inputs as concatenated **32-byte
-big-endian** field words (the same layout used by `proving::public_inputs` and
-the on-chain verifier notes). The count must match the proof's public input
-count, and non-canonical field words are rejected rather than reduced. Private
-witness signals are never sent to the enclave, compared, or included in the
-signed message.
+big-endian** field elements (the same layout used by `proving::public_inputs`
+and the on-chain verifier notes). The count must match the proof's public input
+count, and non-canonical field elements are rejected rather than reduced.
+Private witness signals are never sent to the enclave, compared, or included in
+the signed message.
 
 The signed message is a domain-separated envelope over public data only:
 
@@ -803,13 +804,13 @@ fee, owner address or amount is passed as an app argument, so a relayer cannot
 submit values the proof never authorised. The pinned layout is what tells the
 circuits apart: a note of the wrong length means the wrong circuit.
 
-| method     | public-input words (in order)                                                                                             |
+| method     | public-input field elements (in order)                                                                                    |
 | ---------- | ------------------------------------------------------------------------------------------------------------------------- |
 | `deposit`  | output leaf, deposit amount                                                                                               |
 | `spend`    | 2 roots, 2 nullifiers, 2 output commitments, fee, owner chain address                                                     |
 | `withdraw` | 2 roots, 2 nullifiers, change commitment, recipient (4 big-endian u64 limbs), withdrawal amount, fee, owner chain address |
 
-Amounts arrive as 32-byte field words, so the contract checks that the top 24
+Amounts arrive as 32-byte field elements, so the contract checks that the top 24
 bytes are zero before reading them as `uint64`; its fee and amount arithmetic is
 therefore provably 64-bit. `withdraw` also rebuilds the recipient's address from
 its four limbs and asserts it matches the `recipient` argument, which keeps the
@@ -863,7 +864,7 @@ the statement the call acts on.
 ```text
 "pq-privacy/sgx-app/provekit-verify/v2"   domain tag
 sha256(verifier.pkv)                      32 byte digest of the circuit's key
-u32be public_input_count                  4 byte big-endian word count
+u32be public_input_count                  4 byte big-endian public-input count
 public inputs                             32 bytes per input
 ```
 

@@ -80,7 +80,7 @@ circuits. Fields are `0x`-prefixed hex strings and `u64`s are `bigint`s.
 ```ts
 type Proof = {
   proof: Uint8Array          // as written by `bb prove`
-  publicInputs: Uint8Array   // concatenated 32-byte big-endian words
+  publicInputs: Uint8Array   // concatenated 32-byte big-endian field elements
 }
 ```
 
@@ -140,8 +140,8 @@ import {
 - `pool.ts` builds note commitments, nullifiers, Merkle levels and paths, and a
   `PoolTree` mirror of the contract's leaf list. The `build*Inputs` helpers turn
   notes and a tree into the typed circuit inputs, and
-  `encodePublicInputs`/`decodePublicInputs` read and write the 32-byte word
-  layout the contract parses out of the verifier transaction's note.
+  `encodePublicInputs`/`decodePublicInputs` read and write the 32-byte field
+  element layout the contract parses out of the verifier transaction's note.
 
 ## Compatibility
 

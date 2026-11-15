@@ -8,7 +8,7 @@ use {
 /// Derive the expected public inputs from the ACIR ABI and the witness.
 ///
 /// The ABI lists public parameters in declaration order; arrays are flattened
-/// element by element. Each value becomes one 32-byte big-endian word.
+/// element by element. Each value becomes one 32-byte big-endian field element.
 pub fn expected_public_inputs(witness_path: &Path, acir_path: &Path) -> Result<Vec<[u8; 32]>> {
     let acir_text = fs::read_to_string(acir_path)
         .with_context(|| format!("reading {}", acir_path.display()))?;
@@ -24,7 +24,7 @@ pub fn expected_public_inputs(witness_path: &Path, acir_path: &Path) -> Result<V
         .and_then(JsonValue::as_array)
         .context("ACIR artifact has no abi.parameters array")?;
 
-    let mut words = Vec::new();
+    let mut elements = Vec::new();
     for parameter in parameters {
         if parameter.get("visibility").and_then(JsonValue::as_str) != Some("public") {
             continue;
@@ -44,13 +44,13 @@ pub fn expected_public_inputs(witness_path: &Path, acir_path: &Path) -> Result<V
             .get("type")
             .with_context(|| format!("public parameter '{name}' has no type"))?;
 
-        flatten_public_value(parameter_type, value, name, &mut words)?;
+        flatten_public_value(parameter_type, value, name, &mut elements)?;
     }
 
-    Ok(words)
+    Ok(elements)
 }
 
-/// Read a raw public-input file made of 32-byte big-endian words.
+/// Read a raw public-input file made of 32-byte big-endian field elements.
 pub fn read_public_inputs(path: &Path) -> Result<Vec<[u8; 32]>> {
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if bytes.len() % 32 != 0 {
@@ -67,14 +67,14 @@ pub fn read_public_inputs(path: &Path) -> Result<Vec<[u8; 32]>> {
         .collect())
 }
 
-/// Format words as `0x`-prefixed big-endian hex for diagnostics.
-pub fn format_words(words: &[[u8; 32]]) -> String {
-    words
+/// Format field elements as `0x`-prefixed big-endian hex for diagnostics.
+pub fn format_field_elements(elements: &[[u8; 32]]) -> String {
+    elements
         .iter()
-        .map(|word| {
+        .map(|element| {
             let mut text = String::with_capacity(66);
             text.push_str("0x");
-            for byte in word {
+            for byte in element {
                 text.push_str(&format!("{byte:02x}"));
             }
             text
@@ -87,7 +87,7 @@ fn flatten_public_value(
     parameter_type: &JsonValue,
     value: &TomlValue,
     name: &str,
-    words: &mut Vec<[u8; 32]>,
+    elements: &mut Vec<[u8; 32]>,
 ) -> Result<()> {
     match parameter_type.get("kind").and_then(JsonValue::as_str) {
         Some("array") => {
@@ -110,16 +110,16 @@ fn flatten_public_value(
                 .get("type")
                 .with_context(|| format!("array '{name}' has no element type"))?;
             for item in items {
-                flatten_public_value(inner, item, name, words)?;
+                flatten_public_value(inner, item, name, elements)?;
             }
             Ok(())
         }
         Some("field") => {
-            words.push(parse_field_word(value, name)?);
+            elements.push(parse_field_element(value, name)?);
             Ok(())
         }
         Some("integer") => {
-            words.push(parse_integer_word(value, name)?);
+            elements.push(parse_integer_element(value, name)?);
             Ok(())
         }
         Some(kind) => bail!("unsupported public parameter type '{kind}' for '{name}'"),
@@ -127,14 +127,14 @@ fn flatten_public_value(
     }
 }
 
-fn parse_field_word(value: &TomlValue, name: &str) -> Result<[u8; 32]> {
+fn parse_field_element(value: &TomlValue, name: &str) -> Result<[u8; 32]> {
     let text = value
         .as_str()
         .with_context(|| format!("public field '{name}' must be a hex string"))?;
-    parse_hex_word(text).with_context(|| format!("parsing public field '{name}'"))
+    parse_hex_element(text).with_context(|| format!("parsing public field '{name}'"))
 }
 
-fn parse_hex_word(text: &str) -> Result<[u8; 32]> {
+fn parse_hex_element(text: &str) -> Result<[u8; 32]> {
     let digits = text
         .strip_prefix("0x")
         .or_else(|| text.strip_prefix("0X"))
@@ -148,14 +148,14 @@ fn parse_hex_word(text: &str) -> Result<[u8; 32]> {
     }
 
     let padded = format!("{digits:0>64}");
-    let mut word = [0u8; 32];
-    for (index, byte) in word.iter_mut().enumerate() {
+    let mut element = [0u8; 32];
+    for (index, byte) in element.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&padded[index * 2..index * 2 + 2], 16)?;
     }
-    Ok(word)
+    Ok(element)
 }
 
-fn parse_integer_word(value: &TomlValue, name: &str) -> Result<[u8; 32]> {
+fn parse_integer_element(value: &TomlValue, name: &str) -> Result<[u8; 32]> {
     let number: u128 = match value {
         TomlValue::Integer(value) => u128::try_from(*value)
             .with_context(|| format!("public integer '{name}' is negative"))?,
@@ -165,9 +165,9 @@ fn parse_integer_word(value: &TomlValue, name: &str) -> Result<[u8; 32]> {
         _ => bail!("public integer '{name}' must be an integer or decimal string"),
     };
 
-    let mut word = [0u8; 32];
-    word[16..].copy_from_slice(&number.to_be_bytes());
-    Ok(word)
+    let mut element = [0u8; 32];
+    element[16..].copy_from_slice(&number.to_be_bytes());
+    Ok(element)
 }
 
 #[cfg(test)]
@@ -237,27 +237,27 @@ recipient = [1234605616436508552, "18364758544493064720"]
         fs::write(&acir_path, acir).expect("writing ACIR fixture");
         fs::write(&witness_path, witness).expect("writing witness fixture");
 
-        let words = expected_public_inputs(&witness_path, &acir_path)
+        let elements = expected_public_inputs(&witness_path, &acir_path)
             .expect("deriving expected public inputs");
 
         let _ = fs::remove_dir_all(&dir);
 
-        assert_eq!(words.len(), 5);
+        assert_eq!(elements.len(), 5);
 
         // roots[0] = 0x01
-        assert_eq!(words[0][31], 0x01);
+        assert_eq!(elements[0][31], 0x01);
         // roots[1] = 0x1234
-        assert_eq!(&words[1][30..], &[0x12, 0x34]);
+        assert_eq!(&elements[1][30..], &[0x12, 0x34]);
         // amount = 25
-        assert_eq!(words[2][31], 25);
+        assert_eq!(elements[2][31], 25);
         // recipient[0] = 0x1122334455667788
         assert_eq!(
-            &words[3][24..],
+            &elements[3][24..],
             &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]
         );
         // recipient[1] = 0xfedcba9876543210, supplied as a decimal string
         assert_eq!(
-            &words[4][24..],
+            &elements[4][24..],
             &[0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10]
         );
     }

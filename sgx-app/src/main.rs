@@ -721,8 +721,11 @@ mod tests {
 
         let verifier_key = std::fs::read(&artifacts.vk).unwrap();
         let proof = std::fs::read(&artifacts.proof).unwrap();
-        let words = backend.public_inputs(&artifacts).unwrap();
-        let public_inputs: Vec<u8> = words.iter().flat_map(|word| word.iter().copied()).collect();
+        let elements = backend.public_inputs(&artifacts).unwrap();
+        let public_inputs: Vec<u8> = elements
+            .iter()
+            .flat_map(|element| element.iter().copied())
+            .collect();
 
         let keys = HybridKeypair {
             mldsa: SigningKey::<MlDsa65>::from_seed(&B32::from([0x33u8; 32])),

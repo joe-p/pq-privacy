@@ -72,7 +72,7 @@ describe('note commitments', () => {
 })
 
 describe('public input note', () => {
-  it('encodes spend public inputs as 8 words in declaration order', () => {
+  it('encodes spend public inputs as 8 field elements in declaration order', () => {
     const spend = toml('spend_2x2')
     const values = {
       utxoRoots: [field(spend.utxo_roots[0]), field(spend.utxo_roots[1])] as [Field, Field],

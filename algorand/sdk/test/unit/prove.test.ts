@@ -25,18 +25,18 @@ function fixture(name: string): string[] {
   return JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'fixtures', `${name}.json`), 'utf-8'))
 }
 
-function publicInputWords(bytes: Uint8Array): string[] {
-  const words: string[] = []
+function publicInputFieldElements(bytes: Uint8Array): string[] {
+  const elements: string[] = []
   for (let offset = 0; offset < bytes.length; offset += 32) {
-    words.push(bytes32ToField(bytes.subarray(offset, offset + 32)))
+    elements.push(bytes32ToField(bytes.subarray(offset, offset + 32)))
   }
-  return words
+  return elements
 }
 
 describe('proving', () => {
   it('deposit', async () => {
     const proof = await prover.deposit(depositInputs())
-    expect(publicInputWords(proof.publicInputs)).toEqual(fixture('deposit'))
+    expect(publicInputFieldElements(proof.publicInputs)).toEqual(fixture('deposit'))
     await expect(
       prover.verifyLocal({ ...proof, verificationKey: circuits.deposit.vk }),
     ).resolves.toBe(true)
@@ -44,7 +44,7 @@ describe('proving', () => {
 
   it('spend_2x2', async () => {
     const proof = await prover.spend2x2(spend2x2Inputs())
-    expect(publicInputWords(proof.publicInputs)).toEqual(fixture('spend_2x2'))
+    expect(publicInputFieldElements(proof.publicInputs)).toEqual(fixture('spend_2x2'))
     await expect(
       prover.verifyLocal({ ...proof, verificationKey: circuits.spend_2x2.vk }),
     ).resolves.toBe(true)
@@ -52,7 +52,7 @@ describe('proving', () => {
 
   it('withdraw', async () => {
     const proof = await prover.withdraw(withdrawInputs())
-    expect(publicInputWords(proof.publicInputs)).toEqual(fixture('withdraw'))
+    expect(publicInputFieldElements(proof.publicInputs)).toEqual(fixture('withdraw'))
     await expect(
       prover.verifyLocal({ ...proof, verificationKey: circuits.withdraw.vk }),
     ).resolves.toBe(true)

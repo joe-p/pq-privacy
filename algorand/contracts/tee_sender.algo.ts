@@ -28,7 +28,7 @@ import {
  * ```text
  * "pq-privacy/sgx-app/provekit-verify/v2"   domain tag
  * sha256(verifier.pkv)                      32 byte digest of the circuit's key
- * u32be public_input_count                  4 byte big-endian word count
+ * u32be public_input_count                  4 byte big-endian public-input count
  * public inputs                             32 bytes per input
  * ```
  *
@@ -103,22 +103,22 @@ export class TeeSender extends LogicSig {
 
     const note = Txn.note;
     assert(
-      note.length >= ED25519_SIGNATURE_SIZE + WORD_SIZE,
+      note.length >= ED25519_SIGNATURE_SIZE + FIELD_ELEMENT_SIZE,
       "missing TEE attestation",
     );
     const publicInputsLength: uint64 = note.length - ED25519_SIGNATURE_SIZE;
     assert(
-      publicInputsLength % WORD_SIZE === 0,
-      "public inputs must be whole words",
+      publicInputsLength % FIELD_ELEMENT_SIZE === 0,
+      "public inputs must be whole field elements",
     );
 
     const signature = op.extract(note, 0, ED25519_SIGNATURE_SIZE);
     const publicInputs = op.extract(note, ED25519_SIGNATURE_SIZE);
-    const wordCount: uint64 = publicInputsLength / WORD_SIZE;
+    const publicInputCount: uint64 = publicInputsLength / FIELD_ELEMENT_SIZE;
 
     // Rebuild the exact message the enclave signed from public data only
     const message = MESSAGE_DOMAIN.concat(verifierKeyDigest)
-      .concat(op.extract(op.itob(wordCount), 4, 4))
+      .concat(op.extract(op.itob(publicInputCount), 4, 4))
       .concat(publicInputs);
 
     assert(
@@ -136,8 +136,8 @@ const MESSAGE_DOMAIN = Bytes.fromHex(
 
 /** The Ed25519 signature prefix of an attestation note */
 const ED25519_SIGNATURE_SIZE: uint64 = 64;
-/** One public input, or one `sha256` verifier-key digest */
-const WORD_SIZE: uint64 = 32;
+/** The size of one public input (a field element), or of a `sha256` verifier-key digest */
+const FIELD_ELEMENT_SIZE: uint64 = 32;
 /** An ARC-4 method selector */
 const SELECTOR_SIZE: uint64 = 4;
 
@@ -173,7 +173,7 @@ function poolAppAddress(): bytes {
 function allowedVerifierKeyDigest(selector: bytes): bytes {
   const methods = allowedMethods();
   assert(
-    methods.length % (SELECTOR_SIZE + WORD_SIZE) === 0,
+    methods.length % (SELECTOR_SIZE + FIELD_ELEMENT_SIZE) === 0,
     "invalid allowed methods",
   );
 
@@ -181,11 +181,14 @@ function allowedVerifierKeyDigest(selector: bytes): bytes {
   let index: uint64 = 0;
   while (index < methods.length) {
     if (op.extract(methods, index, SELECTOR_SIZE) === selector) {
-      digest = op.extract(methods, index + SELECTOR_SIZE, WORD_SIZE);
+      digest = op.extract(methods, index + SELECTOR_SIZE, FIELD_ELEMENT_SIZE);
     }
-    index += SELECTOR_SIZE + WORD_SIZE;
+    index += SELECTOR_SIZE + FIELD_ELEMENT_SIZE;
   }
 
-  assert(digest.length === WORD_SIZE, "method is not authorized by the enclave");
+  assert(
+    digest.length === FIELD_ELEMENT_SIZE,
+    "method is not authorized by the enclave",
+  );
   return digest;
 }

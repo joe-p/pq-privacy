@@ -1,6 +1,6 @@
 use {
     anyhow::{bail, Context, Result},
-    proving::{expected_public_inputs, format_words, Artifacts, Backend, Package},
+    proving::{expected_public_inputs, format_field_elements, Artifacts, Backend, Package},
     std::{
         fs,
         panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
@@ -223,7 +223,7 @@ pub fn tampered_vk(kind: BackendKind, package_name: &str) -> Result<()> {
 }
 
 /// Prove a circuit, then check that every verifier rejects a proof with a
-/// bit flipped in the W1 commitment (proof word 10).
+/// bit flipped in the W1 commitment (proof field element 10).
 pub fn tampered_proof_with(
     kind: BackendKind,
     package_name: &str,
@@ -238,7 +238,7 @@ pub fn tampered_proof_with(
         Some(expected_contract_reason),
         "tampered proof",
         |_backend, artifacts, _out_dir| {
-            let tampered = tamper_word(&artifacts.proof, 10, "proof.tampered")?;
+            let tampered = tamper_field_element(&artifacts.proof, 10, "proof.tampered")?;
             Ok(Artifacts {
                 proof: tampered,
                 ..artifacts.clone()
@@ -248,7 +248,7 @@ pub fn tampered_proof_with(
 }
 
 /// Prove a circuit, then check that every verifier rejects a public-input file
-/// with a bit flipped in its first word.
+/// with a bit flipped in its first field element.
 pub fn tampered_public_inputs_with(
     kind: BackendKind,
     package_name: &str,
@@ -267,7 +267,7 @@ pub fn tampered_public_inputs_with(
                 .public_inputs
                 .as_deref()
                 .context("UltraHonk artifacts have no public-input file")?;
-            let tampered = tamper_word(public_inputs, 0, "public_inputs.tampered")?;
+            let tampered = tamper_field_element(public_inputs, 0, "public_inputs.tampered")?;
             Ok(Artifacts {
                 public_inputs: Some(tampered),
                 ..artifacts.clone()
@@ -509,14 +509,18 @@ fn tamper_file(path: &Path, new_name: &str) -> Result<PathBuf> {
     write_tampered(path, new_name, &bytes)
 }
 
-fn tamper_word(path: &Path, word_index: usize, new_name: &str) -> Result<PathBuf> {
+fn tamper_field_element(path: &Path, element_index: usize, new_name: &str) -> Result<PathBuf> {
     let mut bytes =
         fs::read(path).map_err(|error| anyhow::anyhow!("reading {}: {error}", path.display()))?;
-    let offset = word_index.checked_mul(32).context("word index overflow")?;
-    let end = offset.checked_add(32).context("word index overflow")?;
+    let offset = element_index
+        .checked_mul(32)
+        .context("field element index overflow")?;
+    let end = offset
+        .checked_add(32)
+        .context("field element index overflow")?;
     if end > bytes.len() {
         bail!(
-            "{} has {} bytes, too short for word {word_index}",
+            "{} has {} bytes, too short for field element {element_index}",
             path.display(),
             bytes.len()
         );
@@ -530,7 +534,8 @@ fn tamper_word(path: &Path, word_index: usize, new_name: &str) -> Result<PathBuf
 fn tamper_vk_commitment(path: &Path, new_name: &str) -> Result<PathBuf> {
     let mut bytes =
         fs::read(path).map_err(|error| anyhow::anyhow!("reading {}: {error}", path.display()))?;
-    // Three 32-byte header words, then the first commitment's x coordinate.
+    // Three 32-byte header field elements, then the first commitment's x
+    // coordinate.
     let offset = 3 * 32 + 31;
     if offset >= bytes.len() {
         bail!(
@@ -580,7 +585,7 @@ pub fn assert_public_inputs(
         expected.len(),
         actual.len(),
         mismatch,
-        format_words(&expected),
-        format_words(&actual),
+        format_field_elements(&expected),
+        format_field_elements(&actual),
     )
 }

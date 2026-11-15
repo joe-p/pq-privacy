@@ -16,7 +16,6 @@ import {
   Txn,
   uint64,
   BigUint,
-  Bytes,
 } from "@algorandfoundation/algorand-typescript";
 import {
   addLeaf,
@@ -35,20 +34,20 @@ const BN254_MOD = BigUint(
   "0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001",
 );
 
-/** 32 bytes: the width of one public input word */
-const WORD: uint64 = 32;
+/** The size of one public input: a 32-byte field element */
+const FIELD_ELEMENT_SIZE = 32;
 
 /**
- * The number of public-input words each pool circuit commits to.
+ * The number of public-input signals each pool circuit commits to.
  *
  * The contract pins these because it reads the proof's public inputs straight
- * out of the verifier transaction's note: the word count is what tells a
+ * out of the verifier transaction's note: the signal count is what tells a
  * deposit note from a spend note, and an unexpected count means the group is
  * pairing the wrong circuit with this method.
  */
-const DEPOSIT_WORDS: uint64 = 2;
-const SPEND_WORDS: uint64 = 8;
-const WITHDRAW_WORDS: uint64 = 12;
+const DEPOSIT_SIGNALS: uint64 = 2;
+const SPEND_SIGNALS: uint64 = 8;
+const WITHDRAW_SIGNALS: uint64 = 12;
 
 /** Both pool circuits spend exactly two input notes */
 const INPUT_COUNT: uint64 = 2;
@@ -257,32 +256,36 @@ export class PrivacyPool extends Contract {
     );
   }
 
-  /** The 32-byte public-input word at `index` of a verifier note */
-  private noteWord(note: bytes, index: uint64): bytes {
-    return op.extract(note, index * WORD, WORD);
+  private noteFieldElement(
+    note: bytes,
+    index: uint64,
+  ): bytes<typeof FIELD_ELEMENT_SIZE> {
+    return op
+      .extract(note, index * FIELD_ELEMENT_SIZE, FIELD_ELEMENT_SIZE)
+      .toFixed<typeof FIELD_ELEMENT_SIZE>({ length: FIELD_ELEMENT_SIZE });
   }
 
   /** A field-element public input */
-  private noteUint256(note: bytes, index: uint64): Uint256 {
-    const word = this.noteWord(note, index);
-    return new Uint256(word.toFixed<typeof WORD>({ length: WORD }));
+  private noteFieldElementU256(note: bytes, index: uint64): Uint256 {
+    const elem = this.noteFieldElement(note, index);
+    return new Uint256(elem);
   }
 
   /**
    * A `uint64` public input.
    *
-   * Public inputs are field elements, so a `uint64` arrives as a 32-byte word
-   * with the high 24 bytes zero. Those bytes are checked rather than truncated:
+   * Public inputs are field elements which are 32 bytes.
+   * The high 24 bytes are zero. Those bytes are checked rather than truncated:
    * the contract's fee and amount arithmetic must be provably 64-bit even if an
    * authorized verifier were faulty.
    */
   private noteUint64(note: bytes, index: uint64): uint64 {
-    const word = this.noteWord(note, index);
+    const elem = this.noteFieldElement(note, index);
     assert(
-      op.extract(word, 0, 24) === op.bzero(24),
+      op.extract(elem, 0, 24) === op.bzero(24),
       "public input does not fit in a uint64",
     );
-    return op.btoi(op.extract(word, 24, 8));
+    return op.btoi(op.extract(elem, 24, 8));
   }
 
   /**
@@ -301,9 +304,9 @@ export class PrivacyPool extends Contract {
    */
   private assertOwnerChainAddress(
     txnFromOwnerChainAddress: gtxn.Transaction,
-    ownerChainAddressWord: bytes,
+    ownerChainAddressSignal: bytes,
   ) {
-    const ownerChainAddress = BigUint(ownerChainAddressWord);
+    const ownerChainAddress = BigUint(ownerChainAddressSignal);
 
     if (ownerChainAddress === BigUint(0)) {
       return;
@@ -392,20 +395,32 @@ export class PrivacyPool extends Contract {
     this.assertTeeAttestation(zkVerifierTxn);
 
     const note = zkVerifierTxn.note;
-    assert(note.length === SPEND_WORDS * WORD, "unexpected public input count");
+    assert(
+      note.length === SPEND_SIGNALS * FIELD_ELEMENT_SIZE,
+      "unexpected public input count",
+    );
     assert(
       rootEpochs.length === INPUT_COUNT,
       "Epoch count must match input count",
     );
 
-    const utxoRoots = [this.noteUint256(note, 0), this.noteUint256(note, 1)];
-    const nullifiers = [this.noteUint256(note, 2), this.noteUint256(note, 3)];
-    const utxoLeaves = [this.noteUint256(note, 4), this.noteUint256(note, 5)];
+    const utxoRoots = [
+      this.noteFieldElementU256(note, 0),
+      this.noteFieldElementU256(note, 1),
+    ];
+    const nullifiers = [
+      this.noteFieldElementU256(note, 2),
+      this.noteFieldElementU256(note, 3),
+    ];
+    const utxoLeaves = [
+      this.noteFieldElementU256(note, 4),
+      this.noteFieldElementU256(note, 5),
+    ];
     const poolFee = this.noteUint64(note, 6);
 
     this.assertOwnerChainAddress(
       utxoOwnerChainAddressTxn,
-      this.noteWord(note, 7),
+      this.noteFieldElement(note, 7),
     );
     const treeKeys = utxoTree();
     this.assertValidRoots(utxoRoots, rootEpochs, INPUT_COUNT, treeKeys);
@@ -451,11 +466,11 @@ export class PrivacyPool extends Contract {
 
     const note = zkVerifierTxn.note;
     assert(
-      note.length === DEPOSIT_WORDS * WORD,
+      note.length === DEPOSIT_SIGNALS * FIELD_ELEMENT_SIZE,
       "unexpected public input count",
     );
 
-    const utxoLeaf = this.noteUint256(note, 0);
+    const utxoLeaf = this.noteFieldElementU256(note, 0);
     const depositAmount = this.noteUint64(note, 1);
 
     assert(payment.amount > 0, "Deposit amount must be positive");
@@ -499,7 +514,7 @@ export class PrivacyPool extends Contract {
 
     const note = zkVerifierTxn.note;
     assert(
-      note.length === WITHDRAW_WORDS * WORD,
+      note.length === WITHDRAW_SIGNALS * FIELD_ELEMENT_SIZE,
       "unexpected public input count",
     );
     assert(
@@ -507,9 +522,15 @@ export class PrivacyPool extends Contract {
       "Epoch count must match input count",
     );
 
-    const utxoRoots = [this.noteUint256(note, 0), this.noteUint256(note, 1)];
-    const nullifiers = [this.noteUint256(note, 2), this.noteUint256(note, 3)];
-    const utxoLeaf = this.noteUint256(note, 4);
+    const utxoRoots = [
+      this.noteFieldElementU256(note, 0),
+      this.noteFieldElementU256(note, 1),
+    ];
+    const nullifiers = [
+      this.noteFieldElementU256(note, 2),
+      this.noteFieldElementU256(note, 3),
+    ];
+    const utxoLeaf = this.noteFieldElementU256(note, 4);
     const recipientBytes = op
       .itob(this.noteUint64(note, 5))
       .concat(op.itob(this.noteUint64(note, 6)))
@@ -526,7 +547,7 @@ export class PrivacyPool extends Contract {
 
     this.assertOwnerChainAddress(
       utxoOwnerChainAddressTxn,
-      this.noteWord(note, 11),
+      this.noteFieldElement(note, 11),
     );
     const treeKeys = utxoTree();
     this.assertValidRoots(utxoRoots, rootEpochs, INPUT_COUNT, treeKeys);

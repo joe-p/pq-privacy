@@ -2,9 +2,10 @@
 //!
 //! A request supplies a serialized ProveKit verifier key (`verifier.pkv`), a
 //! serialized `NoirProof` (`proof.np`) and the proof's **public inputs** as
-//! 32-byte big-endian words. The proof is accepted only when its embedded public
-//! inputs exactly match the supplied public inputs and the verifier key accepts
-//! the proof. Private witness signals are never sent, compared, or signed.
+//! 32-byte big-endian field elements. The proof is accepted only when its
+//! embedded public inputs exactly match the supplied public inputs and the
+//! verifier key accepts the proof. Private witness signals are never sent,
+//! compared, or signed.
 //!
 //! The verifier key is caller-supplied, so the enclave does not decide which
 //! circuit is valid. Instead the signed message commits to
@@ -42,7 +43,7 @@ pub const MESSAGE_DOMAIN: &[u8] = b"pq-privacy/sgx-app/provekit-verify/v2";
 pub const MAX_VERIFIER_KEY_LEN: usize = 4 * 1024 * 1024;
 /// Maximum accepted serialized ProveKit proof size on the wire (8 MiB).
 pub const MAX_PROOF_LEN: usize = 8 * 1024 * 1024;
-/// Maximum accepted public-input blob size (1 MiB = 32K field words).
+/// Maximum accepted public-input blob size (1 MiB = 32K field elements).
 pub const MAX_PUBLIC_INPUTS_LEN: usize = 1024 * 1024;
 
 /// Maximum accepted decompressed verifier key size (16 MiB).
@@ -116,22 +117,27 @@ pub fn verify_and_encode(
     let proof: NoirProof =
         file::deserialize(proof_bytes).context("decoding serialized ProveKit proof")?;
 
-    let expected_words: Vec<[u8; 32]> = proof.public_inputs.0.iter().map(field_to_word).collect();
-    let supplied_words: Vec<[u8; 32]> = public_inputs
+    let expected_elements: Vec<[u8; 32]> = proof
+        .public_inputs
+        .0
+        .iter()
+        .map(field_element_bytes)
+        .collect();
+    let supplied_elements: Vec<[u8; 32]> = public_inputs
         .chunks_exact(32)
         .map(|chunk| <[u8; 32]>::try_from(chunk).expect("chunk is exactly 32 bytes"))
         .collect();
 
-    if supplied_words.len() != expected_words.len() {
+    if supplied_elements.len() != expected_elements.len() {
         bail!(
             "public input count mismatch: got {}, proof has {}",
-            supplied_words.len(),
-            expected_words.len()
+            supplied_elements.len(),
+            expected_elements.len()
         );
     }
-    if let Some(index) = supplied_words
+    if let Some(index) = supplied_elements
         .iter()
-        .zip(&expected_words)
+        .zip(&expected_elements)
         .position(|(supplied, expected)| supplied != expected)
     {
         bail!("public input {index} does not match the proof's public input");
@@ -142,7 +148,7 @@ pub fn verify_and_encode(
         .context("ProveKit proof verification failed")?;
 
     let key_digest: [u8; 32] = Sha256::digest(verifier_key).into();
-    Ok(encode_message(&key_digest, &supplied_words))
+    Ok(encode_message(&key_digest, &supplied_elements))
 }
 
 /// Encode the canonical message signed after a successful verification.
@@ -153,19 +159,19 @@ fn encode_message(key_digest: &[u8; 32], public_inputs: &[[u8; 32]]) -> Vec<u8> 
     message.extend_from_slice(MESSAGE_DOMAIN);
     message.extend_from_slice(key_digest);
     message.extend_from_slice(&(public_inputs.len() as u32).to_be_bytes());
-    for word in public_inputs {
-        message.extend_from_slice(word);
+    for element in public_inputs {
+        message.extend_from_slice(element);
     }
     message
 }
 
-/// Encode one BN254 field element as a 32-byte big-endian word.
-fn field_to_word(value: &FieldElement) -> [u8; 32] {
+/// Encode one BN254 field element as its 32-byte big-endian encoding.
+fn field_element_bytes(value: &FieldElement) -> [u8; 32] {
     let bytes = value.into_bigint().to_bytes_be();
     debug_assert!(bytes.len() <= 32);
-    let mut word = [0u8; 32];
-    word[32 - bytes.len()..].copy_from_slice(&bytes);
-    word
+    let mut element = [0u8; 32];
+    element[32 - bytes.len()..].copy_from_slice(&bytes);
+    element
 }
 
 /// Reject a compressed input whose decompressed form is unreasonably large.
@@ -252,7 +258,7 @@ mod tests {
         let error = verify_and_encode(b"not a key", b"not a proof", &[0u8; 31]).unwrap_err();
         assert!(
             error.to_string().contains("multiple of 32"),
-            "non-word-aligned public inputs must be rejected: {error:#}"
+            "public inputs that are not whole field elements must be rejected: {error:#}"
         );
     }
 

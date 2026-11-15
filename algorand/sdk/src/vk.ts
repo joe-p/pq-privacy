@@ -2,7 +2,7 @@ import { VerificationKeyMismatchError } from './errors.js'
 
 /** The pairing point object's limbs, counted as public inputs in the key but carried in the proof */
 export const PAIRING_POINTS_SIZE = 8
-/** Three 32-byte header words followed by the 28 precomputed G1 commitments */
+/** Three 32-byte header field elements followed by the 28 precomputed G1 commitments */
 export const VERIFICATION_KEY_LENGTH = 3 * 32 + 28 * 64
 
 function readUint64BE(bytes: Uint8Array, offset: number): number {
@@ -21,9 +21,9 @@ export function checkVerificationKey(vk: Uint8Array): void {
       `verification key is ${vk.length} bytes, expected ${VERIFICATION_KEY_LENGTH}`,
     )
   }
-  for (let word = 0; word < 3; word++) {
-    if (vk.subarray(word * 32, word * 32 + 24).some((byte) => byte !== 0)) {
-      throw new VerificationKeyMismatchError(`verification key header word ${word} does not fit in 8 bytes`)
+  for (let element = 0; element < 3; element++) {
+    if (vk.subarray(element * 32, element * 32 + 24).some((byte) => byte !== 0)) {
+      throw new VerificationKeyMismatchError(`verification key header element ${element} does not fit in 8 bytes`)
     }
   }
 }

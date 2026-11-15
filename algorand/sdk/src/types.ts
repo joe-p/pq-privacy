@@ -20,7 +20,7 @@ export type CircuitArtifact = {
 export type Proof = {
   /** The proof bytes, as written by `bb prove` */
   proof: Uint8Array
-  /** The public inputs as concatenated 32-byte big-endian words, excluding the pairing point limbs */
+  /** The public inputs as concatenated 32-byte big-endian field elements, excluding the pairing point limbs */
   publicInputs: Uint8Array
 }
 

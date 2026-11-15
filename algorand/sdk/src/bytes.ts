@@ -16,16 +16,16 @@ export function hexToBytes(hex: string): Uint8Array {
   return bytes
 }
 
-/** Convert a field element's hex to its 32-byte big-endian word, left-padding short values */
+/** Convert a field element's hex to its 32-byte big-endian encoding, left-padding short values */
 export function fieldToBytes32(field: string): Uint8Array {
   const bare = field.startsWith('0x') || field.startsWith('0X') ? field.slice(2) : field
   if (bare.length > 64) throw new Error(`field element is wider than 32 bytes: ${field}`)
   return hexToBytes(bare.padStart(64, '0'))
 }
 
-/** Convert a 32-byte big-endian word to 0x-prefixed hex */
+/** Convert a 32-byte big-endian field element to 0x-prefixed hex */
 export function bytes32ToField(bytes: Uint8Array): `0x${string}` {
-  if (bytes.length !== 32) throw new Error(`expected a 32-byte word, got ${bytes.length} bytes`)
+  if (bytes.length !== 32) throw new Error(`expected a 32-byte field element, got ${bytes.length} bytes`)
   return bytesToHex(bytes)
 }
 

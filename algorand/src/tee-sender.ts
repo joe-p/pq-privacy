@@ -21,7 +21,7 @@ import { TEE_SENDER_TEAL } from '../generated/TeeSenderTeal'
  * ```text
  * "pq-privacy/sgx-app/provekit-verify/v2"   domain tag
  * sha256(verifier.pkv)                      32 byte digest of the circuit's key
- * u32be public_input_count                  4 byte big-endian word count
+ * u32be public_input_count                  4 byte big-endian public-input count
  * public inputs                             32 bytes per input
  * ```
  *
@@ -44,8 +44,8 @@ export const TEE_ATTESTATION_DOMAIN = new TextEncoder().encode('pq-privacy/sgx-a
 /** The Ed25519 signature that prefixes an attestation note */
 export const ED25519_SIGNATURE_SIZE = 64
 
-/** The size of one public input, or of a `sha256` verifier-key digest */
-export const WORD_SIZE = 32
+/** The size of one public input (a field element), or of a `sha256` verifier-key digest */
+export const FIELD_ELEMENT_SIZE = 32
 
 /**
  * ARC-4 signatures of the pool methods a TEE may authorize.
@@ -65,23 +65,23 @@ export const POOL_TEE_METHODS = {
 export function encodeTeeAttestationMessage(options: {
   /** `sha256` of the ProveKit verifier key the proof was verified against */
   verifierKeyDigest: Uint8Array
-  /** The proof's public inputs as concatenated 32 byte words */
+  /** The proof's public inputs as concatenated 32 byte field elements */
   publicInputs: Uint8Array
 }): Uint8Array {
   const { verifierKeyDigest, publicInputs } = options
-  if (verifierKeyDigest.length !== WORD_SIZE) {
-    throw new RangeError(`verifier key digest must be ${WORD_SIZE} bytes, got ${verifierKeyDigest.length}`)
+  if (verifierKeyDigest.length !== FIELD_ELEMENT_SIZE) {
+    throw new RangeError(`verifier key digest must be ${FIELD_ELEMENT_SIZE} bytes, got ${verifierKeyDigest.length}`)
   }
-  if (publicInputs.length % WORD_SIZE !== 0) {
-    throw new RangeError(`public inputs must be a multiple of ${WORD_SIZE} bytes, got ${publicInputs.length}`)
+  if (publicInputs.length % FIELD_ELEMENT_SIZE !== 0) {
+    throw new RangeError(`public inputs must be a multiple of ${FIELD_ELEMENT_SIZE} bytes, got ${publicInputs.length}`)
   }
 
-  const message = new Uint8Array(TEE_ATTESTATION_DOMAIN.length + WORD_SIZE + 4 + publicInputs.length)
+  const message = new Uint8Array(TEE_ATTESTATION_DOMAIN.length + FIELD_ELEMENT_SIZE + 4 + publicInputs.length)
   message.set(TEE_ATTESTATION_DOMAIN, 0)
   message.set(verifierKeyDigest, TEE_ATTESTATION_DOMAIN.length)
-  const wordCountOffset = TEE_ATTESTATION_DOMAIN.length + WORD_SIZE
-  new DataView(message.buffer).setUint32(wordCountOffset, publicInputs.length / WORD_SIZE, false)
-  message.set(publicInputs, wordCountOffset + 4)
+  const publicInputCountOffset = TEE_ATTESTATION_DOMAIN.length + FIELD_ELEMENT_SIZE
+  new DataView(message.buffer).setUint32(publicInputCountOffset, publicInputs.length / FIELD_ELEMENT_SIZE, false)
+  message.set(publicInputs, publicInputCountOffset + 4)
   return message
 }
 
@@ -205,12 +205,12 @@ export class TeeSender {
    */
   static async compile(algod: Algodv2, options: CompileTeeSenderOptions): Promise<TeeSender> {
     const allowedMethods = new Uint8Array(
-      options.methods.length * (4 + WORD_SIZE),
+      options.methods.length * (4 + FIELD_ELEMENT_SIZE),
     )
     options.methods.forEach((method, index) => {
-      const offset = index * (4 + WORD_SIZE)
-      if (method.verifierKeyDigest.length !== WORD_SIZE) {
-        throw new RangeError(`verifier key digest must be ${WORD_SIZE} bytes, got ${method.verifierKeyDigest.length}`)
+      const offset = index * (4 + FIELD_ELEMENT_SIZE)
+      if (method.verifierKeyDigest.length !== FIELD_ELEMENT_SIZE) {
+        throw new RangeError(`verifier key digest must be ${FIELD_ELEMENT_SIZE} bytes, got ${method.verifierKeyDigest.length}`)
       }
       allowedMethods.set(ABIMethod.fromSignature(method.signature).getSelector(), offset)
       allowedMethods.set(method.verifierKeyDigest, offset + 4)

@@ -15,9 +15,9 @@ use {
     proving::{discover_packages, expected_public_inputs, repo_root},
 };
 
-fn word(word: &[u8; 32]) -> String {
+fn field_element(element: &[u8; 32]) -> String {
     let mut hex = String::from("0x");
-    for byte in word {
+    for byte in element {
         hex.push_str(&format!("{byte:02x}"));
     }
     hex
@@ -38,8 +38,10 @@ fn sdk_public_input_fixtures_match() -> Result<()> {
             "algorand/sdk/circuits/{}/artifact.json",
             package.name
         ));
-        let words = expected_public_inputs(&package.prover_toml(), &acir)?;
-        let json = serde_json::to_string_pretty(&words.iter().map(word).collect::<Vec<_>>())? + "\n";
+        let elements = expected_public_inputs(&package.prover_toml(), &acir)?;
+        let json =
+            serde_json::to_string_pretty(&elements.iter().map(field_element).collect::<Vec<_>>())?
+                + "\n";
 
         let path = fixtures.join(format!("{}.json", package.name));
         if write {

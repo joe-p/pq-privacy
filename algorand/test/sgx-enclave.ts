@@ -102,7 +102,7 @@ export type VerifyAndSignRequest = {
   verifierKey: Uint8Array
   /** The serialized ProveKit proof (`proof.np`) */
   proof: Uint8Array
-  /** The proof's public inputs as concatenated 32-byte words */
+  /** The proof's public inputs as concatenated 32-byte field elements */
   publicInputs: Uint8Array
 }
 
@@ -320,7 +320,7 @@ export type ProveKitArtifacts = {
   verifierKey: Uint8Array
   /** The serialized proof the enclave must be given */
   proof: Uint8Array
-  /** The proof's public inputs, as concatenated 32-byte words */
+  /** The proof's public inputs, as concatenated 32-byte field elements */
   publicInputs: Uint8Array
 }
 

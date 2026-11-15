@@ -106,7 +106,7 @@ export async function createProver(options: ProverOptions = {}): Promise<Prover>
       const expected = publicInputCountFromVerificationKey(verificationKey)
       if (publicInputs.length !== expected * 32) {
         throw new PublicInputsLengthError(
-          `public inputs are ${publicInputs.length} bytes, but the verification key declares ${expected} words`,
+          `public inputs are ${publicInputs.length} bytes, but the verification key declares ${expected} field elements`,
         )
       }
 

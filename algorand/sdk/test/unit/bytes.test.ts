@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { bytes32ToField, bytesToHex, fieldToBytes32, hexToBytes } from '../../src/index.js'
 
 describe('byte helpers', () => {
-  it('round-trips a field element through its 32-byte word', () => {
+  it('round-trips a field element through its 32 bytes', () => {
     const field = '0x0bb9'
     const bytes = fieldToBytes32(field)
     expect(bytes.length).toBe(32)

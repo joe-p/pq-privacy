@@ -209,45 +209,47 @@ export type PublicInputs = {
   }
 }
 
-function word(value: Field | bigint | U64): Uint8Array {
+function fieldElement(value: Field | bigint | U64): Uint8Array {
   const big = typeof value === 'bigint' ? value : typeof value === 'number' ? BigInt(value) : asField(value)
-  if (big < 0n || big >= 1n << 256n) throw new InvalidInputError(`value does not fit in a 32-byte word: ${big}`)
+  if (big < 0n || big >= 1n << 256n) {
+    throw new InvalidInputError(`value does not fit in a 32-byte field element: ${big}`)
+  }
   return Uint8Array.from(Buffer.from(big.toString(16).padStart(64, '0'), 'hex'))
 }
 
-function concat(words: Uint8Array[]): Uint8Array {
-  const out = new Uint8Array(words.length * 32)
-  words.forEach((value, index) => out.set(value, index * 32))
+function concat(elements: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(elements.length * 32)
+  elements.forEach((value, index) => out.set(value, index * 32))
   return out
 }
 
-/** Encode a circuit's public inputs as the 32-byte words the verifier expects */
+/** Encode a circuit's public inputs as the 32-byte field elements the verifier expects */
 export function encodePublicInputs<C extends CircuitName>(name: C, inputs: PublicInputs[C]): Uint8Array {
   switch (name) {
     case 'deposit': {
       const values = inputs as PublicInputs['deposit']
-      return concat([word(values.utxoLeaf), word(values.depositAmount)])
+      return concat([fieldElement(values.utxoLeaf), fieldElement(values.depositAmount)])
     }
     case 'spend_2x2': {
       const values = inputs as PublicInputs['spend_2x2']
       return concat([
-        ...values.utxoRoots.map(word),
-        ...values.nullifiers.map(word),
-        ...values.utxoLeaves.map(word),
-        word(values.fee),
-        word(values.ownerChainAddress),
+        ...values.utxoRoots.map(fieldElement),
+        ...values.nullifiers.map(fieldElement),
+        ...values.utxoLeaves.map(fieldElement),
+        fieldElement(values.fee),
+        fieldElement(values.ownerChainAddress),
       ])
     }
     case 'withdraw': {
       const values = inputs as PublicInputs['withdraw']
       return concat([
-        ...values.utxoRoots.map(word),
-        ...values.nullifiers.map(word),
-        word(values.utxoLeaf),
-        ...values.withdrawRecipient.map(word),
-        word(values.withdrawAmount),
-        word(values.fee),
-        word(values.ownerChainAddress),
+        ...values.utxoRoots.map(fieldElement),
+        ...values.nullifiers.map(fieldElement),
+        fieldElement(values.utxoLeaf),
+        ...values.withdrawRecipient.map(fieldElement),
+        fieldElement(values.withdrawAmount),
+        fieldElement(values.fee),
+        fieldElement(values.ownerChainAddress),
       ])
     }
     default:
@@ -255,28 +257,32 @@ export function encodePublicInputs<C extends CircuitName>(name: C, inputs: Publi
   }
 }
 
-function wordAt(bytes: Uint8Array, index: number): bigint {
+function fieldElementAt(bytes: Uint8Array, index: number): bigint {
   return BigInt(`0x${Buffer.from(bytes.subarray(index * 32, (index + 1) * 32)).toString('hex')}`)
 }
 
 function fieldAt(bytes: Uint8Array, index: number): Field {
-  return `0x${wordAt(bytes, index).toString(16).padStart(64, '0')}`
+  return `0x${fieldElementAt(bytes, index).toString(16).padStart(64, '0')}`
 }
 
-/** Decode the words of a verifier note back into the circuit's public inputs */
+/** Decode the field elements of a verifier note back into the circuit's public inputs */
 export function decodePublicInputs<C extends CircuitName>(name: C, bytes: Uint8Array): PublicInputs[C] {
-  const words = bytes.length / 32
-  if (!Number.isInteger(words)) throw new InvalidInputError(`public inputs are a whole number of 32-byte words`)
+  const elementCount = bytes.length / 32
+  if (!Number.isInteger(elementCount)) {
+    throw new InvalidInputError(`public inputs are a whole number of 32-byte field elements`)
+  }
 
   const expect = (count: number) => {
-    if (words !== count) throw new InvalidInputError(`${name} public inputs are ${count} words, got ${words}`)
+    if (elementCount !== count) {
+      throw new InvalidInputError(`${name} public inputs are ${count} field elements, got ${elementCount}`)
+    }
   }
   const fields = (from: number, count: number) => Array.from({ length: count }, (_, i) => fieldAt(bytes, from + i))
 
   switch (name) {
     case 'deposit': {
       expect(2)
-      return { utxoLeaf: fieldAt(bytes, 0), depositAmount: wordAt(bytes, 1) } as PublicInputs[C]
+      return { utxoLeaf: fieldAt(bytes, 0), depositAmount: fieldElementAt(bytes, 1) } as PublicInputs[C]
     }
     case 'spend_2x2': {
       expect(8)
@@ -284,7 +290,7 @@ export function decodePublicInputs<C extends CircuitName>(name: C, bytes: Uint8A
         utxoRoots: fields(0, 2) as [Field, Field],
         nullifiers: fields(2, 2) as [Field, Field],
         utxoLeaves: fields(4, 2) as [Field, Field],
-        fee: wordAt(bytes, 6),
+        fee: fieldElementAt(bytes, 6),
         ownerChainAddress: fieldAt(bytes, 7),
       } as PublicInputs[C]
     }
@@ -294,14 +300,19 @@ export function decodePublicInputs<C extends CircuitName>(name: C, bytes: Uint8A
         utxoRoots: fields(0, 2) as [Field, Field],
         nullifiers: fields(2, 2) as [Field, Field],
         utxoLeaf: fieldAt(bytes, 4),
-        withdrawRecipient: [wordAt(bytes, 5), wordAt(bytes, 6), wordAt(bytes, 7), wordAt(bytes, 8)] as [
+        withdrawRecipient: [
+          fieldElementAt(bytes, 5),
+          fieldElementAt(bytes, 6),
+          fieldElementAt(bytes, 7),
+          fieldElementAt(bytes, 8),
+        ] as [
           U64,
           U64,
           U64,
           U64,
         ],
-        withdrawAmount: wordAt(bytes, 9),
-        fee: wordAt(bytes, 10),
+        withdrawAmount: fieldElementAt(bytes, 9),
+        fee: fieldElementAt(bytes, 10),
         ownerChainAddress: fieldAt(bytes, 11),
       } as PublicInputs[C]
     }
