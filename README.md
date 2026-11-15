@@ -59,13 +59,15 @@ sequenceDiagram
     Alice->>Bob: Encrypted utxo secrets<br>HPKE with PQ hybrid KEM
     Bob->>Client:  utxo secrets<br>(plaintext)
     Note over Client: Prove ZK UTXO spends via ProveKit (PQ) + Ultrahonk (ECC)<br>Secrets never leave client
-    Client->>TEEs: ProveKit Proof
-    Note over TEEs: ProveKit verification on each TEE
-    TEEs->>Client: ML-DSA65 + Ed25519 signatures<br>Attest that the proof verifies
     Client->>Contracts: Group 1: ultrahonk verifier + stage call
-    Note over Contracts: Verifies ultrahonk proof<br>Stages public inputs by attestation digest
-    Client->>Contracts: Group 2: TEE signature lsigs + one attest call per TEE
-    Note over Contracts: Verifies each TEE signature<br>Records distinct attestations<br>Threshold-reaching call consumes statement<br>Progresses pool state
+    loop TEE verification
+        Client->>TEEs: ProveKit Proof
+        Note over TEEs: ProveKit verification
+        TEEs->>Client: ML-DSA65 + Ed25519 signatures<br>Attest that the proof verifies
+        Client->>Contracts: Group 2: TEE signature lsigs + one attest call per TEE
+        Note over Contracts: Verifies each TEE signature<br>Records distinct attestations
+    end
+    Note over Contracts: Pool state progresses
 ```
 
 ### Key Components
