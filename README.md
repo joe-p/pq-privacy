@@ -1,4 +1,4 @@
-# ProveKit 1.0.3 privacy-pool UTXO demo
+# ProveKit privacy-pool UTXO demo
 
 ## Protocol Overview
 
