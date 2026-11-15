@@ -1,7 +1,7 @@
 import algosdk from 'algosdk'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { POOL_TEE_METHODS, signTeeAttestation, TeeSender } from '../src/tee-sender'
-import type { PrivacyPoolClient } from '../generated/PrivacyPoolClient'
+import type { TestPrivacyPoolClient } from '../generated/TestPrivacyPoolClient'
 import {
   bootstrap,
   DEFAULT_POOL_FEE,
@@ -41,7 +41,7 @@ const DEPOSIT_AMOUNT = 5_000_000n
 const WITHDRAWN = 1_000_000n
 
 let tee: TeeSender
-let appClient: PrivacyPoolClient
+let appClient: TestPrivacyPoolClient
 let appAddress: algosdk.Address
 let creator: Account
 let user: Account

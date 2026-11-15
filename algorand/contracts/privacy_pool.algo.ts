@@ -25,7 +25,6 @@ import {
   EPOCHS_PER_BOX,
   isValidRootForEpoch,
   ROOT_CACHE_SIZE,
-  sealAndRotate,
   TREE_DEPTH,
   TreeKeys,
   TreeState,
@@ -95,7 +94,7 @@ const UTXO_TREE_EPOCH_BOXES = "ue";
  * compile-time constants; a second tree later gets its own function and its own
  * methods.
  */
-function utxoTree(): TreeKeys {
+export function utxoTree(): TreeKeys {
   return {
     state: UTXO_TREE_STATE,
     rootCache: UTXO_TREE_ROOT_CACHE,
@@ -219,7 +218,7 @@ export class PrivacyPool extends Contract {
     this.poolLiability.value = 0;
   }
 
-  private assertTeeSender() {
+  protected assertTeeSender() {
     assert(
       this.teeSenders(Txn.sender).exists,
       "tee txn must be sent from authorized sender",
@@ -352,18 +351,6 @@ export class PrivacyPool extends Contract {
         ownerChainAddress,
       "owner chain address does not match txn sender",
     );
-  }
-
-  /**
-   * Seal the current tree as an epoch and start a fresh tree.
-   *
-   * Notes in the sealed epoch remain spendable by proving against that epoch's
-   * final root. This normally happens automatically when the tree fills, but
-   * exposing it lets operators and tests seal a partial epoch.
-   */
-  sealEpoch() {
-    this.assertTeeSender();
-    sealAndRotate(utxoTree(), this.poolLiability.value);
   }
 
   /** Reduce tracked note value, rejecting inconsistent accounting. */

@@ -24,7 +24,7 @@ import {
   type Spend2x2Inputs,
   type WithdrawInputs,
 } from 'algorand-ultrahonk-sdk'
-import { PrivacyPoolClient } from '../generated/PrivacyPoolClient'
+import { TestPrivacyPoolClient } from '../generated/TestPrivacyPoolClient'
 import {
   encodeTeeAttestationMessage,
   POOL_TEE_METHODS,
@@ -84,8 +84,8 @@ let userA: Account
 let userB: Account
 let recipient: Account
 let feePayer: Account
-let appClient: PrivacyPoolClient
-let appAddress: PrivacyPoolClient['appAddress']
+let appClient: TestPrivacyPoolClient
+let appAddress: TestPrivacyPoolClient['appAddress']
 
 let noteA1: PoolNote
 let noteA2: PoolNote
@@ -578,7 +578,7 @@ describe.skipIf(!sgxToolchainAvailable())('TEE attestation over the sgx-app sock
 
   let enclave: SgxApp
   let tee: TeeSender
-  let attestedApp: PrivacyPoolClient
+  let attestedApp: TestPrivacyPoolClient
   let attestedAppAddress: algosdk.Address
   let attestedCreator: Account
   let depositor: Account

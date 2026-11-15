@@ -56,8 +56,8 @@ import {
  * Template variables:
  *  - `TMPL_ED25519_PUBKEY`: the enclave's Ed25519 public key (32 bytes).
  *  - `TMPL_ALLOWED_METHODS`: the 4 byte ARC-4 selector of every pool method the
- *    enclave may authorize. Anything else - `sealEpoch`, `bootstrap`, ... - has
- *    no statement for the enclave to sign and is refused here.
+ *    enclave may authorize. Anything else - `bootstrap`, ... - has no statement
+ *    for the enclave to sign and is refused here.
  *  - `TMPL_POOL_APP_ID`: the `PrivacyPool` application id. The logic sig can only
  *    ever call (or fund) that app.
  */
@@ -95,8 +95,8 @@ export class TeeSender extends LogicSig {
     );
 
     // Only the methods the enclave can attest to are allowed. Anything else -
-    // `sealEpoch`, `bootstrap`, ... - has no statement for the enclave to sign,
-    // and would be authorized by nothing if it were allowed here.
+    // `bootstrap`, ... - has no statement for the enclave to sign, and would be
+    // authorized by nothing if it were allowed here.
     assert(Txn.numAppArgs > 0, "missing method selector");
     assertAllowedMethod(op.extract(Txn.applicationArgs(0), 0, SELECTOR_SIZE));
 

@@ -8,6 +8,7 @@ import {
 } from 'algorand-ultrahonk-sdk'
 import { POOL_TEE_METHODS, poolAllowedMethods, signTeeAttestation, type TeeSenderMethod } from '../src/tee-sender'
 import { PrivacyPoolClient } from '../generated/PrivacyPoolClient'
+import { TestPrivacyPoolClient } from '../generated/TestPrivacyPoolClient'
 
 /** LocalNet, shared by the contract test suites */
 export const localnet = new Localnet()
@@ -71,8 +72,8 @@ export type DeployedApp = {
   sender: Account
   /** A plain account allowed as a verifier, used by the proof-less tests */
   verifier: Account
-  appClient: PrivacyPoolClient
-  appAddress: PrivacyPoolClient['appAddress']
+  appClient: TestPrivacyPoolClient
+  appAddress: TestPrivacyPoolClient['appAddress']
 }
 
 /** Encode a 32-byte Algorand account the way the pool circuit does */
@@ -135,7 +136,7 @@ export async function deployApp(options: DeployAppOptions = {}): Promise<Deploye
   const sender = await localnet.generateAccount({ fund: 0n })
   const verifier = await getProoflessVerifier()
 
-  const { appClient, appAddress } = await PrivacyPoolClient.create.bare({
+  const { appClient, appAddress } = await TestPrivacyPoolClient.create.bare({
     algod: localnet.algod,
     sender: creator,
     // The pool rebuilds the attested digest itself, so the verifier-key digests
@@ -263,7 +264,7 @@ export async function defaultEpochs(appClient: PrivacyPoolClient, count: number)
 }
 
 export async function sealEpoch(
-  appClient: PrivacyPoolClient,
+  appClient: TestPrivacyPoolClient,
   sender: Account,
   feePayer: Account,
 ) {

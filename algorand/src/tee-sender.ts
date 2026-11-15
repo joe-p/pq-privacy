@@ -62,8 +62,8 @@ export const VERIFIER_KEY_DIGEST_SIZE = 32
  * The enclave only signs statements, not method calls, so each method is pinned
  * to the verifier-key digest of the circuit it expects: the logic sig only
  * allows these selectors, and the pool only accepts a digest computed under the
- * matching key. Methods without a statement - `sealEpoch`, `bootstrap` - are not
- * listed and can never be called from the logic sig.
+ * matching key. Methods without a statement - `bootstrap` - are not listed and
+ * can never be called from the logic sig.
  */
 export const POOL_TEE_METHODS = {
   deposit: 'deposit(txn,pay)void',
