@@ -80,19 +80,34 @@ const PENDING_BOX_PREFIX = "p";
  * A pending statement's value layout.
  *
  * The box key is the digest the enclave signs. The value is
- * `[1 byte action][32 byte stager][public inputs]`. The action tag binds the
- * statement to the apply method that may consume it, and the stager address is
- * where the pending-box MBR is refunded when the statement is applied.
+ * `[1 byte action][32 byte stager][8 byte remaining][bitmap][public inputs]`.
+ * The action tag binds the statement to the apply method that may attest to it,
+ * and the stager address is where the pending-box MBR is refunded when the
+ * statement commits.
+ *
+ * `remaining` starts at the bootstrap TEE threshold and is decremented by each
+ * distinct TEE sender. `bitmap` has one bit per bootstrapped TEE sender, so the
+ * same sender cannot attest twice; only the call that decrements it to zero
+ * performs the tree or money changes.
  */
-const PENDING_STATEMENT_HEADER_SIZE: uint64 = 1 + 32;
+const PENDING_STATEMENT_HEADER_SIZE: uint64 = 1 + 32 + 8;
+
+/** Offset of the remaining-attestation counter within a pending statement */
+const PENDING_REMAINING_OFFSET: uint64 = 1 + 32;
+
+/** Offset of the TEE-sender bitmap within a pending statement */
+const PENDING_BITMAP_OFFSET: uint64 = PENDING_STATEMENT_HEADER_SIZE;
+
+/** The maximum size of an AVM box */
+const MAX_BOX_SIZE: uint64 = 32768;
 
 /**
- * Opcode budget for staging or consuming a pending statement.
+ * Opcode budget for staging or recording a pending statement attestation.
  *
  * The default app-call budget is 700, and these paths hash the statement, touch
  * a box and submit an inner payment. The group's fee payer covers the extra.
  */
-const PENDING_STATEMENT_BUDGET: uint64 = 3000;
+const PENDING_STATEMENT_BUDGET: uint64 = 5000;
 
 /** The apply method a pending statement was staged for */
 const ACTION_DEPOSIT: uint64 = 1;
@@ -158,11 +173,11 @@ export class PrivacyPool extends Contract {
 
   nullifiers = BoxMap<Uint256, bytes<0>>({ keyPrefix: "n" });
 
-  // Proven statements waiting for the TEE's apply call, keyed by the digest the
+  // Proven statements waiting for their TEE threshold, keyed by the digest the
   // enclave signs. `stage*` creates one after the grouped UltraHonk verifier has
-  // checked the proof; the matching apply method consumes it after the TEE
-  // sender's logic sig has checked the enclave's signature over that digest.
-  // The box is funded by its stager and that MBR is refunded on apply.
+  // checked the proof; each apply call records one TEE sender's attestation in
+  // it, and the call that reaches the threshold consumes the statement. The box
+  // is funded by its stager and that MBR is refunded when it commits.
   pendingStatements = BoxMap<Uint256, bytes>({ keyPrefix: PENDING_BOX_PREFIX });
 
   // Total value of notes that have been deposited but not yet spent or
@@ -170,13 +185,23 @@ export class PrivacyPool extends Contract {
   // storage growth can never consume funds backing outstanding notes.
   poolLiability = GlobalState<uint64>({ key: "pl" });
 
-  // Accounts authorized to submit state-changing calls, fixed when the app is
+  // The number of distinct TEE attestations a statement needs before it commits.
+  // Fixed at bootstrap, like the sender set, so replacing the quorum means
+  // deploying a new app.
+  teeThreshold = GlobalState<uint64>({ key: "tt" });
+
+  // How many TEE senders were bootstrapped. A pending statement reserves one bit
+  // per sender so an attestation cannot be replayed by the same sender.
+  teeSenderCount = GlobalState<uint64>({ key: "tc" });
+
+  // Accounts authorized to attest to a pending statement, fixed when the app is
   // bootstrapped. There is no way to add or remove one afterwards, so replacing a
   // TEE means deploying a new app. The TEE sender is normally the `TeeSender`
   // logic sig, whose program verifies the enclave's signature over the attested
-  // digest; `consumePendingStatement` then matches that digest to the staged
-  // public inputs each apply call acts on.
-  teeSenders = BoxMap<Account, bytes<0>>({ keyPrefix: "s" });
+  // digest; `attestPendingStatement` then matches that digest to the staged
+  // public inputs and records the sender's index. The stored value is the
+  // sender's bitmap index.
+  teeSenders = BoxMap<Account, uint64>({ keyPrefix: "s" });
 
   // The HonkVerifier logic sig addresses allowed to verify a proof in a stage
   // group. Each circuit has its own verifier key, and therefore its own logic
@@ -231,32 +256,70 @@ export class PrivacyPool extends Contract {
     }
   }
 
-  bootstrap(teeSenders: Account[], zkVerifiers: Account[]) {
+  bootstrap(
+    teeSenders: Account[],
+    zkVerifiers: Account[],
+    teeThreshold: uint64,
+  ) {
     assert(
       Txn.sender === Global.creatorAddress,
       "must be bootstrapped by creator",
     );
-    assert(teeSenders.length > 0, "at least one tee sender is required");
+    const senderCount: uint64 = teeSenders.length;
+    assert(senderCount > 0, "at least one tee sender is required");
     assert(zkVerifiers.length > 0, "at least one zk verifier is required");
+    assert(teeThreshold > 0, "tee threshold must be positive");
+    assert(
+      teeThreshold <= senderCount,
+      "tee threshold exceeds tee sender count",
+    );
 
+    // Every pending statement reserves one bitmap bit per bootstrapped sender.
+    // Fail here rather than when the first statement is staged if the largest
+    // circuit's pending box could not exist.
+    const bitmapSize: uint64 = (senderCount + 7) / 8;
+    assert(
+      PENDING_STATEMENT_HEADER_SIZE +
+        bitmapSize +
+        WITHDRAW_SIGNALS * FIELD_ELEMENT_SIZE <=
+        MAX_BOX_SIZE,
+      "tee sender bitmap does not fit in a pending box",
+    );
+
+    // No notes exist yet, so nothing is reserved. Bootstrap the tree before the
+    // sender loop so a second bootstrap still fails with the tree's own message.
+    bootstrapTree(utxoTree(), 0);
+
+    let senderIndex: uint64 = 0;
     for (const teeSender of teeSenders) {
+      assert(!this.teeSenders(teeSender).exists, "duplicate tee sender");
       this.teeSenders(teeSender).create();
+      this.teeSenders(teeSender).value = senderIndex;
+      senderIndex += 1;
     }
 
     for (const zkVerifier of zkVerifiers) {
       this.zkVerifiers(zkVerifier).create();
     }
 
-    // No notes exist yet, so nothing is reserved.
-    bootstrapTree(utxoTree(), 0);
+    this.teeThreshold.value = teeThreshold;
+    this.teeSenderCount.value = senderCount;
     this.poolLiability.value = 0;
   }
 
-  protected assertTeeSender() {
+  /** The bootstrapped TEE sender's bitmap index, if it is authorized */
+  protected assertTeeSender(): uint64 {
+    const sender = this.teeSenders(Txn.sender);
     assert(
-      this.teeSenders(Txn.sender).exists,
+      sender.exists,
       "tee txn must be sent from authorized sender",
     );
+    return sender.value;
+  }
+
+  /** The size in bytes of a pending statement's TEE-sender bitmap */
+  private pendingBitmapSize(): uint64 {
+    return (this.teeSenderCount.value + 7) / 8;
   }
 
   /**
@@ -323,17 +386,28 @@ export class PrivacyPool extends Contract {
       )
       .toFixed<typeof TEE_DIGEST_SIZE>({ length: TEE_DIGEST_SIZE });
 
+    const bitmapSize = this.pendingBitmapSize();
+    const valueSize: uint64 =
+      PENDING_STATEMENT_HEADER_SIZE +
+      bitmapSize +
+      signalCount * FIELD_ELEMENT_SIZE;
+
     const pendingBox = this.pendingStatements(new Uint256(digest));
     assert(!pendingBox.exists, "statement is already pending");
 
     const preMbr = Global.currentApplicationAddress.minBalance;
-    pendingBox.create({
-      size: PENDING_STATEMENT_HEADER_SIZE + signalCount * FIELD_ELEMENT_SIZE,
-    });
-    pendingBox.value = op
-      .extract(op.itob(action), 7, 1)
-      .concat(Txn.sender.bytes)
-      .concat(publicInputs);
+    pendingBox.create({ size: valueSize });
+    pendingBox.replace(0, op.extract(op.itob(action), 7, 1));
+    pendingBox.replace(1, Txn.sender.bytes);
+    pendingBox.replace(
+      PENDING_REMAINING_OFFSET,
+      op.itob(this.teeThreshold.value),
+    );
+    // `create` has already zeroed the bitmap.
+    pendingBox.replace(
+      PENDING_BITMAP_OFFSET + bitmapSize,
+      publicInputs,
+    );
     const postMbr = Global.currentApplicationAddress.minBalance;
     const boxMbr: uint64 = postMbr - preMbr;
 
@@ -344,7 +418,7 @@ export class PrivacyPool extends Contract {
   }
 
   /**
-   * Consume the pending statement the TEE attestation in this call's note covers.
+   * Record one TEE attestation for the pending statement in this call's note.
    *
    * The `TeeSender` logic sig has already verified the enclave's Ed25519 signature
    * over the digest in the note. The pool's job is to prove that digest belongs to
@@ -353,11 +427,19 @@ export class PrivacyPool extends Contract {
    * `sha512_256(domain || sha256(verifier.pkv) || u32be count || public inputs)`
    * from the box value under the verifier-key digest pinned to this apply method.
    *
-   * The box is deleted and its measured MBR refunded to the stager before the
-   * caller makes any tree or money changes, so a failed apply reverts the box
-   * deletion along with everything else.
+   * The sender's bitmap bit is set and the remaining counter is decremented. The
+   * same sender cannot attest twice, so replaying one captured attestation does
+   * not advance the quorum. The call that reaches zero deletes the box and
+   * refunds its measured MBR to the stager before the caller makes any tree or
+   * money changes, so a failed commit reverts the box deletion along with
+   * everything else. A call that has not reached the threshold returns empty
+   * public inputs and makes no other state changes.
    */
-  private consumePendingStatement(action: uint64, signalCount: uint64): bytes {
+  private attestPendingStatement(
+    action: uint64,
+    signalCount: uint64,
+    senderIndex: uint64,
+  ): bytes {
     ensureBudget(PENDING_STATEMENT_BUDGET);
     const attestation = Txn.note;
     assert(
@@ -371,20 +453,21 @@ export class PrivacyPool extends Contract {
     const pendingBox = this.pendingStatements(new Uint256(digest));
     assert(pendingBox.exists, "pending statement not found");
 
-    const staged = pendingBox.get({ default: Bytes() });
+    const bitmapSize = this.pendingBitmapSize();
+    const publicInputsOffset: uint64 =
+      PENDING_STATEMENT_HEADER_SIZE + bitmapSize;
     assert(
-      staged.length ===
-        PENDING_STATEMENT_HEADER_SIZE + signalCount * FIELD_ELEMENT_SIZE,
+      pendingBox.length ===
+        publicInputsOffset + signalCount * FIELD_ELEMENT_SIZE,
       "unexpected staged statement",
     );
     assert(
-      op.btoi(op.extract(staged, 0, 1)) === action,
+      op.btoi(pendingBox.extract(0, 1)) === action,
       "staged action does not match the method",
     );
 
-    const publicInputs = op.extract(
-      staged,
-      PENDING_STATEMENT_HEADER_SIZE,
+    const publicInputs = pendingBox.extract(
+      publicInputsOffset,
       signalCount * FIELD_ELEMENT_SIZE,
     );
 
@@ -396,7 +479,41 @@ export class PrivacyPool extends Contract {
       "TEE attestation digest does not match the staged public inputs",
     );
 
-    const stager = Account(op.extract(staged, 1, 32));
+    const remaining = op.btoi(
+      pendingBox.extract(PENDING_REMAINING_OFFSET, 8),
+    );
+    assert(remaining > 0, "tee threshold already reached");
+    assert(
+      remaining <= this.teeThreshold.value,
+      "invalid pending attestation count",
+    );
+
+    const bitmapByteOffset: uint64 =
+      PENDING_BITMAP_OFFSET + senderIndex / 8;
+    const bitIndex: uint64 = senderIndex % 8;
+    const mask: uint64 = 1 << bitIndex;
+    const bitmapByte = pendingBox.extract(bitmapByteOffset, 1);
+    const currentByte = op.getByte(bitmapByte, 0);
+    assert(
+      (currentByte & mask) === 0,
+      "tee sender has already attested",
+    );
+    pendingBox.replace(
+      bitmapByteOffset,
+      op.setByte(bitmapByte, 0, currentByte | mask),
+    );
+
+    const nextRemaining: uint64 = remaining - 1;
+    pendingBox.replace(
+      PENDING_REMAINING_OFFSET,
+      op.itob(nextRemaining),
+    );
+
+    if (nextRemaining > 0) {
+      return Bytes();
+    }
+
+    const stager = Account(pendingBox.extract(1, 32));
 
     const preMbr = Global.currentApplicationAddress.minBalance;
     pendingBox.delete();
@@ -556,31 +673,44 @@ export class PrivacyPool extends Contract {
   }
 
   /**
-   * Spend input notes and append output notes.
+   * Record a TEE attestation for a spend, committing it at the threshold.
    *
-   * The public inputs are read from the pending statement the TEE attestation in
-   * this call's note covers, in the order the circuit declares them: two Merkle
-   * roots, two nullifiers, two output commitments, the pool fee, and the owner
-   * chain address of the inputs. `stageSpend` and the grouped UltraHonk verifier
-   * ran in an earlier transaction group.
+   * Each call from a bootstrapped TEE sender records one attestation in the
+   * pending statement named by the note digest. Until the bootstrap threshold is
+   * reached, the call succeeds without changing the tree, nullifiers, liability
+   * or balances. The call that reaches the threshold consumes the statement and
+   * performs the spend.
+   *
+   * The public inputs are read from the pending statement in the order the
+   * circuit declares them: two Merkle roots, two nullifiers, two output
+   * commitments, the pool fee, and the owner chain address of the inputs.
+   * `stageSpend` and the grouped UltraHonk verifier ran in an earlier transaction
+   * group.
    *
    * Each input supplies the Merkle root it was proven against and the epoch that
    * root belongs to. Inputs may come from different epochs, which lets a
    * transaction combine notes created before and after a tree rotation.
    *
    * The inputs must all have been committed to the same owner chain address,
-   * which the proof reveals as the last public input.
-   *
-   * The TEE sender's logic sig has already checked the enclave's signature over
-   * this call's note digest; see `consumePendingStatement`.
+   * which the proof reveals as the last public input. The TEE sender's logic sig
+   * has already checked the enclave's signature over this call's note digest; see
+   * `attestPendingStatement`.
    */
   spend(
     utxoOwnerChainAddressTxn: gtxn.Transaction,
     rootEpochs: uint64[],
   ) {
-    this.assertTeeSender();
+    const senderIndex = this.assertTeeSender();
 
-    const note = this.consumePendingStatement(ACTION_SPEND, SPEND_SIGNALS);
+    const note = this.attestPendingStatement(
+      ACTION_SPEND,
+      SPEND_SIGNALS,
+      senderIndex,
+    );
+    if (note.length === 0) {
+      return;
+    }
+
     assert(
       rootEpochs.length === INPUT_COUNT,
       "Epoch count must match input count",
@@ -631,24 +761,35 @@ export class PrivacyPool extends Contract {
   }
 
   /**
-   * Append a deposit note commitment to the tree.
+   * Record a TEE attestation for a deposit, committing it at the threshold.
    *
-   * The public inputs are read from the pending statement the TEE attestation in
-   * this call's note covers: the output leaf, then the deposited amount. The
-   * amount must also equal the grouped payment, because that is where the funds
-   * come from. `stageDeposit` and the grouped UltraHonk verifier ran in an
-   * earlier transaction group.
+   * Until the bootstrap threshold is reached, the call must carry a zero-amount
+   * payment: it only records an attestation and must not move the depositor's
+   * funds. The call that reaches the threshold consumes the statement, requires
+   * the real deposit payment, and appends the note commitment to the tree.
    *
-   * The TEE sender's logic sig has already checked the enclave's signature over
-   * this call's note digest; see `consumePendingStatement`.
+   * The public inputs are read from the pending statement: the output leaf, then
+   * the deposited amount. The amount must also equal the grouped payment, because
+   * that is where the funds come from. `stageDeposit` and the grouped UltraHonk
+   * verifier ran in an earlier transaction group. The TEE sender's logic sig has
+   * already checked the enclave's signature over this call's note digest; see
+   * `attestPendingStatement`.
    */
   deposit(payment: gtxn.PaymentTxn) {
-    this.assertTeeSender();
+    const senderIndex = this.assertTeeSender();
 
-    const note = this.consumePendingStatement(
+    const note = this.attestPendingStatement(
       ACTION_DEPOSIT,
       DEPOSIT_SIGNALS,
+      senderIndex,
     );
+    if (note.length === 0) {
+      assert(
+        payment.amount === 0,
+        "only the committing attestation may fund the deposit",
+      );
+      return;
+    }
 
     const utxoLeaf = this.noteFieldElementU256(note, 0);
     const depositAmount = this.noteUint64(note, 1);
@@ -668,32 +809,42 @@ export class PrivacyPool extends Contract {
   }
 
   /**
-   * Spend input notes, append a change note, and pay a public recipient.
+   * Record a TEE attestation for a withdrawal, committing it at the threshold.
    *
-   * The public inputs are read from the pending statement the TEE attestation in
-   * this call's note covers: two roots, two nullifiers, the change commitment,
-   * the recipient's address as four big-endian uint64 limbs, the withdrawal
-   * amount, the pool fee, and the owner chain address of the inputs. `stageWithdraw`
-   * and the grouped UltraHonk verifier ran in an earlier transaction group.
+   * Each call from a bootstrapped TEE sender records one attestation. Until the
+   * bootstrap threshold is reached, the call succeeds without paying the
+   * recipient or changing the tree, nullifiers, liability or balances. The call
+   * that reaches the threshold consumes the statement and performs the
+   * withdrawal.
+   *
+   * The public inputs are read from the pending statement: two roots, two
+   * nullifiers, the change commitment, the recipient's address as four big-endian
+   * uint64 limbs, the withdrawal amount, the pool fee, and the owner chain address
+   * of the inputs. `stageWithdraw` and the grouped UltraHonk verifier ran in an
+   * earlier transaction group.
    *
    * The revealed recipient is bound to the `recipient` argument so the payout
    * destination is visible in the call, and the inner payment is atomic with the
-   * nullifier and tree updates.
-   *
-   * The TEE sender's logic sig has already checked the enclave's signature over
-   * this call's note digest; see `consumePendingStatement`.
+   * nullifier and tree updates. The TEE sender's logic sig has already checked the
+   * enclave's signature over this call's note digest; see
+   * `attestPendingStatement`.
    */
   withdraw(
     utxoOwnerChainAddressTxn: gtxn.Transaction,
     rootEpochs: uint64[],
     recipient: Account,
   ) {
-    this.assertTeeSender();
+    const senderIndex = this.assertTeeSender();
 
-    const note = this.consumePendingStatement(
+    const note = this.attestPendingStatement(
       ACTION_WITHDRAW,
       WITHDRAW_SIGNALS,
+      senderIndex,
     );
+    if (note.length === 0) {
+      return;
+    }
+
     assert(
       rootEpochs.length === INPUT_COUNT,
       "Epoch count must match input count",

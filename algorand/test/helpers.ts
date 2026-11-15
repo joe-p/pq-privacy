@@ -187,6 +187,8 @@ export async function bootstrap(
   creator: Account,
   teeSenders: AccountLike[],
   zkVerifiers?: AccountLike[],
+  /** Distinct TEE attestations an apply statement needs; defaults to 1 */
+  teeThreshold: number | bigint = 1,
 ) {
   const verifiers = zkVerifiers ?? [await getProoflessVerifier()]
   await appClient.call.bootstrap({
@@ -194,6 +196,7 @@ export async function bootstrap(
     args: {
       teeSenders: teeSenders.map((teeSender) => teeSender.address.toString()),
       zkVerifiers: verifiers.map((verifier) => verifier.address.toString()),
+      teeThreshold: BigInt(teeThreshold),
     },
   })
 }
@@ -315,8 +318,9 @@ export async function pendingMbrPayment(
   appClient: PrivacyPoolClient,
   circuit: PoolCircuit,
 ): Promise<algosdk.TransactionWithSigner> {
+  const teeSenderCount = (await appClient.state.global()).keys.teeSenderCount ?? 1n
   return signerPayment(stager, appClient.appAddress, {
-    amount: pendingBoxMbr(SIGNAL_COUNTS[circuit]),
+    amount: pendingBoxMbr(SIGNAL_COUNTS[circuit], Number(teeSenderCount)),
   })
 }
 

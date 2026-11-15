@@ -398,3 +398,179 @@ describe('TeeSender logic sig', () => {
     expect(reason).toMatch(/fee coverage must close to the pool/)
   })
 })
+
+/**
+ * A separate pool for the N-of-M threshold tests, so their bootstrap threshold
+ * does not change the single-signature behaviour above.
+ */
+describe('TEE threshold', () => {
+  const THRESHOLD_KEY_DIGEST = new Uint8Array(32).fill(0xa7)
+  const THRESHOLD_DEPOSIT = 2_000_000n
+
+  let thresholdApp: TestPrivacyPoolClient
+  let thresholdAppAddress: algosdk.Address
+  let thresholdCreator: Account
+  let thresholdDepositor: Account
+  let thresholdFeePayer: Account
+  let thresholdVerifier: Account
+  let thresholdEnclaves: Account[]
+  let thresholdTees: TeeSender[]
+  let impostorEnclave: Account
+  let impostor: TeeSender
+
+  function depositAttest(
+    tee: TeeSender,
+    enclaveKey: Account,
+    publicInputs: Uint8Array,
+    amount: bigint,
+  ) {
+    return localnet
+      .composer()
+      .addPayment({
+        sender: thresholdFeePayer,
+        receiver: thresholdFeePayer.address.toString(),
+        amount: 0n,
+        feePercent: 1,
+      })
+      .addMethodCall(
+        thresholdApp.params.deposit({
+          sender: tee.sender(),
+          staticFee: 0n,
+          note: attest(THRESHOLD_KEY_DIGEST, publicInputs, enclaveKey.sk),
+          args: {
+            payment: {
+              sender: thresholdDepositor,
+              receiver: thresholdAppAddress.toString(),
+              amount,
+              staticFee: 0n,
+            },
+          },
+        }),
+      )
+      .execute(localnet.algod)
+  }
+
+  beforeAll(async () => {
+    await requireLocalnet()
+
+    const methods = [{ signature: POOL_TEE_METHODS.deposit, verifierKeyDigest: THRESHOLD_KEY_DIGEST }]
+    const deployed = await deployApp({ funding: 5_000_000n, methods })
+    thresholdApp = deployed.appClient
+    thresholdAppAddress = deployed.appAddress
+    thresholdCreator = deployed.creator
+    thresholdVerifier = await getProoflessVerifier()
+    thresholdFeePayer = await localnet.generateAccount({ fund: 10_000_000n })
+    thresholdDepositor = await localnet.generateAccount({ fund: 10_000_000n })
+    thresholdEnclaves = [
+      algosdk.generateAccount(),
+      algosdk.generateAccount(),
+      algosdk.generateAccount(),
+    ]
+
+    thresholdTees = await Promise.all(
+      thresholdEnclaves.map((key) =>
+        TeeSender.compile(localnet.algod, {
+          ed25519PublicKey: key.addr.publicKey,
+          methods,
+          poolAppId: thresholdApp.appId,
+        }),
+      ),
+    )
+
+    impostorEnclave = algosdk.generateAccount()
+    impostor = await TeeSender.compile(localnet.algod, {
+      ed25519PublicKey: impostorEnclave.addr.publicKey,
+      methods,
+      poolAppId: thresholdApp.appId,
+    })
+
+    // 2-of-3: any two distinct bootstrapped enclaves can commit a statement.
+    await bootstrap(thresholdApp, thresholdCreator, thresholdTees, [thresholdVerifier], 2)
+  })
+
+  it('commits only when a second distinct TEE sender attests', async () => {
+    const publicInputs = depositNote({
+      utxoLeaf: 2_101n,
+      depositAmount: THRESHOLD_DEPOSIT,
+    })
+    const stager = await getProoflessRelayer()
+    await stageStatement(thresholdApp, 'deposit', stager, publicInputs, {
+      verifier: thresholdVerifier,
+    })
+
+    // A non-committing attestation cannot move the depositor's funds early.
+    await expect(
+      depositAttest(
+        thresholdTees[0]!,
+        thresholdEnclaves[0]!,
+        publicInputs,
+        THRESHOLD_DEPOSIT,
+      ),
+    ).rejects.toThrow(/only the committing attestation may fund the deposit/)
+
+    // The first attestation is recorded but does not move the tree or money.
+    await depositAttest(thresholdTees[0]!, thresholdEnclaves[0]!, publicInputs, 0n)
+    expect((await thresholdApp.state.keys.utxoState()).treeIndex).toBe(0n)
+    expect((await thresholdApp.state.global()).keys.poolLiability).toBe(0n)
+
+    // The same sender cannot satisfy the quorum by replaying its attestation.
+    await expect(
+      depositAttest(thresholdTees[0]!, thresholdEnclaves[0]!, publicInputs, 0n),
+    ).rejects.toThrow(/tee sender has already attested/)
+
+    // A different sender reaches the threshold and commits in the same call.
+    await depositAttest(
+      thresholdTees[1]!,
+      thresholdEnclaves[1]!,
+      publicInputs,
+      THRESHOLD_DEPOSIT,
+    )
+
+    expect((await thresholdApp.state.keys.utxoState()).treeIndex).toBe(1n)
+    expect((await thresholdApp.state.global()).keys.poolLiability).toBe(
+      THRESHOLD_DEPOSIT,
+    )
+  })
+
+  it('rejects a TEE sender that was not bootstrapped', async () => {
+    const publicInputs = depositNote({
+      utxoLeaf: 2_102n,
+      depositAmount: THRESHOLD_DEPOSIT,
+    })
+    await stageStatement(
+      thresholdApp,
+      'deposit',
+      await getProoflessRelayer(),
+      publicInputs,
+      { verifier: thresholdVerifier },
+    )
+
+    await expect(
+      depositAttest(impostor, impostorEnclave, publicInputs, 0n),
+    ).rejects.toThrow(/tee txn must be sent from authorized sender/)
+  })
+
+  it('rejects an invalid bootstrap threshold', async () => {
+    const deployed = await deployApp({
+      methods: [{ signature: POOL_TEE_METHODS.deposit, verifierKeyDigest: THRESHOLD_KEY_DIGEST }],
+    })
+
+    await expect(
+      bootstrap(deployed.appClient, deployed.creator, [thresholdTees[0]!], [thresholdVerifier], 0),
+    ).rejects.toThrow(/tee threshold must be positive/)
+
+    await expect(
+      bootstrap(deployed.appClient, deployed.creator, [thresholdTees[0]!], [thresholdVerifier], 2),
+    ).rejects.toThrow(/tee threshold exceeds tee sender count/)
+
+    await expect(
+      bootstrap(
+        deployed.appClient,
+        deployed.creator,
+        [thresholdTees[0]!, thresholdTees[0]!],
+        [thresholdVerifier],
+        1,
+      ),
+    ).rejects.toThrow(/duplicate tee sender/)
+  })
+})

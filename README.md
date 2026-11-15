@@ -30,17 +30,17 @@ In order to generate the proof, Bob's client needs to get the latest merkle tree
 
 #### Step Three: TEE Attests to ProveKit Verification
 
-Bob's client now sends his ProveKit proof to the TEE service. This does NOT require transmission of any private information. The TEE will return a hybrid signature (currently Ed25519 + ML-DSA65) that attests to this verification
+Bob's client now sends his ProveKit proof to the TEE service. This does NOT require transmission of any private information. Each TEE returns a hybrid signature (currently Ed25519 + ML-DSA65) that attests to this verification. The pool is bootstrapped with an N-of-M TEE threshold, so a statement commits only after N distinct TEE senders attest to it.
 
 #### Step Four: Call Algorand Contracts
 
-Now with the local ultrahonk proof and TEE-attestation of the ProveKit verification, Bob's client can call the contracts in two groups. There are three contracts involved:
+Now with the local ultrahonk proof and TEE attestations of the ProveKit verification, Bob's client can call the contracts in two phases. There are three contracts involved:
 
 - Ultrahonk verifier lsig: Verifies the ultrahonk proof in the first group.
-- Pool app: In the first group it stages the proof's public inputs under the attestation digest; in the second group it consumes that pending statement, matches it to the TEE-attested digest, ensures the utxos haven't already been spent, adds new UTXOs to the tree and updates the root.
-- TEE signature verifies lsig: In the second group, verifies the signature from the TEE over the attestation digest.
+- Pool app: In the first group it stages the proof's public inputs under the attestation digest; in the second phase each TEE sender's call records one attestation, and the call that reaches the bootstrap threshold consumes that pending statement, matches it to the TEE-attested digest, ensures the utxos haven't already been spent, adds new UTXOs to the tree and updates the root.
+- TEE signature verifies lsig: In the second phase, each logic sig verifies its enclave's signature over the attestation digest.
 
-The first group is permissionless: anyone can submit the proof and pay the pending-box MBR. The second group is authorized by the TEE sender and refunds that MBR when it applies the statement. This keeps proof verification, TEE attestation and tree updates independent without changing the public inputs or the circuits.
+The first group is permissionless: anyone can submit the proof and pay the pending-box MBR. The second phase is authorized by N distinct bootstrapped TEE senders; the committing call refunds that MBR when it applies the statement. This keeps proof verification, TEE attestation and tree updates independent without changing the public inputs or the circuits.
 
 ### Sequence Diagram
 
@@ -50,8 +50,8 @@ sequenceDiagram
     actor Bob
     participant Client as Bob's Local Device
     participant Contracts@{ "type" : "collections" }
-    participant TEE
-    Note over TEE: Generates PQ ML-DSA65 + Ed25519 keypair<br>One-time TEE attestation
+    participant TEEs@{ "type" : "collections" } as N-of-M TEE quorum
+    Note over TEEs: Each generates a PQ ML-DSA65 + Ed25519 keypair<br>M senders and threshold N are fixed at bootstrap
     Alice->Bob: Established communication channel<br>Can be on-chain messages<br>Ideally off-chain (signal, matrix, etc.)
     loop chain follower
         Client-->Contracts: Construct utxo merkle tree
@@ -59,13 +59,13 @@ sequenceDiagram
     Alice->>Bob: Encrypted utxo secrets<br>HPKE with PQ hybrid KEM
     Bob->>Client:  utxo secrets<br>(plaintext)
     Note over Client: Prove ZK UTXO spends via ProveKit (PQ) + Ultrahonk (ECC)<br>Secrets never leave client
-    Client->>TEE: ProveKit Proof
-    Note over TEE: ProveKit verification
-    TEE->>Client: ML-DSA65 + Ed25519 signature<br>Attests that the proof verifies
+    Client->>TEEs: ProveKit Proof
+    Note over TEEs: ProveKit verification on each TEE
+    TEEs->>Client: ML-DSA65 + Ed25519 signatures<br>Attest that the proof verifies
     Client->>Contracts: Group 1: ultrahonk verifier + stage call
     Note over Contracts: Verifies ultrahonk proof<br>Stages public inputs by attestation digest
-    Client->>Contracts: Group 2: TEE signature lsig + apply call
-    Note over Contracts: Verifies TEE signature<br>Consumes staged statement<br>Progresses pool state
+    Client->>Contracts: Group 2: TEE signature lsigs + one attest call per TEE
+    Note over Contracts: Verifies each TEE signature<br>Records distinct attestations<br>Threshold-reaching call consumes statement<br>Progresses pool state
 ```
 
 ### Key Components

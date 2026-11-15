@@ -35,10 +35,14 @@ import { TEE_SENDER_TEAL } from '../generated/TeeSenderTeal'
  *
  * The `TeeSender` logic sig (see `contracts/tee_sender.algo.ts`) checks the
  * signature over the digest - it never sees the public inputs - so its address
- * can be handed to `PrivacyPool.bootstrap` as the authorized TEE sender.
+ * can be handed to `PrivacyPool.bootstrap` as one of the authorized TEE senders.
  * `PrivacyPool` then rebuilds the message from the staged public inputs in the
  * pending box keyed by that digest, hashes it under its own pinned
  * verifier-key digest, and refuses the call unless it matches the note.
+ *
+ * A pool is bootstrapped with M TEE senders and an N-of-M threshold. Each TEE
+ * sender submits its own apply call; the pool records one bitmap bit per sender
+ * in the pending box and commits only on the call that reaches the threshold.
  */
 
 /** The domain tag the enclave prefixes to every statement it signs (`sgx-app/src/provekit.rs::MESSAGE_DOMAIN`) */
@@ -100,17 +104,30 @@ const PENDING_BOX_PREFIX_SIZE = 1
 const PENDING_BOX_DIGEST_SIZE = 32
 const PENDING_BOX_ACTION_SIZE = 1
 const PENDING_BOX_STAGER_SIZE = 32
+const PENDING_BOX_REMAINING_SIZE = 8
 
 /**
  * The MBR of one pending statement box: `2500 + 400 * (name length + value length)`.
  *
  * A pending box is named `"p" || digest` and holds
- * `[1 byte action][32 byte stager][public inputs]`. Its stager pays this amount
- * with the stage call and receives it back when the apply call deletes the box.
+ * `[1 byte action][32 byte stager][8 byte remaining][bitmap][public inputs]`.
+ * The bitmap has one bit per bootstrapped TEE sender, so its size is
+ * `ceil(teeSenderCount / 8)` bytes. Its stager pays this amount with the stage
+ * call and receives it back when the threshold is reached and the box is
+ * deleted.
  */
-export function pendingBoxMbr(signalCount: number): bigint {
+export function pendingBoxMbr(signalCount: number, teeSenderCount = 1): bigint {
+  if (!Number.isSafeInteger(teeSenderCount) || teeSenderCount < 1) {
+    throw new RangeError(`tee sender count must be a positive integer, got ${teeSenderCount}`)
+  }
   const nameLength = PENDING_BOX_PREFIX_SIZE + PENDING_BOX_DIGEST_SIZE
-  const valueLength = PENDING_BOX_ACTION_SIZE + PENDING_BOX_STAGER_SIZE + signalCount * FIELD_ELEMENT_SIZE
+  const bitmapSize = Math.ceil(teeSenderCount / 8)
+  const valueLength =
+    PENDING_BOX_ACTION_SIZE +
+    PENDING_BOX_STAGER_SIZE +
+    PENDING_BOX_REMAINING_SIZE +
+    bitmapSize +
+    signalCount * FIELD_ELEMENT_SIZE
   return 2500n + 400n * BigInt(nameLength + valueLength)
 }
 
