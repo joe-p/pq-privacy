@@ -4,16 +4,20 @@ import {
   encodeTeeAttestationMessage,
   ED25519_SIGNATURE_SIZE,
   POOL_TEE_METHODS,
+  poolAllowedMethods,
   TEE_ATTESTATION_DOMAIN,
+  TEE_ATTESTATION_DIGEST_SIZE,
   teeAttestationDigest,
   teeAttestationNote,
   FIELD_ELEMENT_SIZE,
 } from '../src/tee-sender'
 
 /**
- * The attestation encoding is the interface with `sgx-app`: the enclave signs
- * `provekit.rs::encode_message` and the logic sig rebuilds the same bytes. These
- * vectors pin the layout so a change on either side cannot go unnoticed.
+ * The attestation encoding is the interface between `sgx-app` and the Algorand
+ * contracts: the enclave signs the SHA-512/256 digest of
+ * `provekit.rs::encode_message`, the logic sig verifies the signature over the
+ * digest in the note, and the pool rebuilds the message to check the digest.
+ * These vectors pin the layout so a change on either side cannot go unnoticed.
  */
 describe('TEE attestation encoding', () => {
   it('uses the enclave domain tag', () => {
@@ -69,21 +73,38 @@ describe('TEE attestation encoding', () => {
     ).toThrow(/multiple of 32/)
   })
 
-  it('carries the signature before the public inputs', () => {
+  it('carries the signature before the digest, and nothing else', () => {
     const signature = new Uint8Array(ED25519_SIGNATURE_SIZE).fill(0x7f)
-    const publicInputs = new Uint8Array(32).fill(0x02)
+    const digest = new Uint8Array(TEE_ATTESTATION_DIGEST_SIZE).fill(0x02)
 
-    const note = teeAttestationNote({ signature, publicInputs })
+    const note = teeAttestationNote({ signature, digest })
 
-    expect(note.length).toBe(ED25519_SIGNATURE_SIZE + publicInputs.length)
+    expect(note.length).toBe(ED25519_SIGNATURE_SIZE + TEE_ATTESTATION_DIGEST_SIZE)
     expect(note.subarray(0, ED25519_SIGNATURE_SIZE)).toEqual(signature)
-    expect(note.subarray(ED25519_SIGNATURE_SIZE)).toEqual(publicInputs)
-    expect(() => teeAttestationNote({ signature: new Uint8Array(63), publicInputs })).toThrow(/signature/)
+    expect(note.subarray(ED25519_SIGNATURE_SIZE)).toEqual(digest)
+    expect(() => teeAttestationNote({ signature: new Uint8Array(63), digest })).toThrow(/signature/)
+    expect(() => teeAttestationNote({ signature, digest: new Uint8Array(31) })).toThrow(/digest/)
+  })
+
+  it('encodes the pool\'s method pinning as selector || sha256(verifier key)', () => {
+    const methods = [
+      { signature: POOL_TEE_METHODS.deposit, verifierKeyDigest: new Uint8Array(32).fill(0xd0) },
+      { signature: POOL_TEE_METHODS.spend, verifierKeyDigest: new Uint8Array(32).fill(0x51) },
+    ]
+
+    const allowed = poolAllowedMethods(methods)
+
+    expect(Buffer.from(allowed).toString('hex')).toBe(
+      'c8e5f4f3' + 'd0'.repeat(32) + '9fd61e49' + '51'.repeat(32),
+    )
+    expect(() =>
+      poolAllowedMethods([{ signature: POOL_TEE_METHODS.deposit, verifierKeyDigest: new Uint8Array(31) }]),
+    ).toThrow(/verifier key digest/)
   })
 
   it('authorizes the pool methods by their ARC-4 selectors', () => {
-    // The logic sig maps a selector to the verifier-key digest of the circuit the
-    // method expects, so these signatures are what `bootstrap`ed calls carry.
+    // The logic sig allows exactly these selectors, so these are the only methods
+    // a TEE call can carry.
     expect(
       Object.fromEntries(
         Object.entries(POOL_TEE_METHODS).map(([name, signature]) => [

@@ -866,8 +866,8 @@ in that case.
 
 A logic sig's address is derived from its program, so anyone can submit
 transactions from it. The `TeeSender` program therefore re-establishes the
-enclave's authorization itself: it approves a call only if the enclave signed
-the statement the call acts on.
+enclave's authorization itself: it approves a call only if the enclave signed a
+digest, which the pool then matches against the statement the call acts on.
 
 `sgx-app` verifies a ProveKit proof inside the enclave and signs the SHA-512/256
 digest of this message (`sgx-app/src/provekit.rs::encode_message` and
@@ -883,26 +883,30 @@ sha512_256(
 ```
 
 The proof is not part of the message, so the whole statement can be rebuilt on
-chain from public data, and the signature input is a fixed 32 bytes. The
-signature travels in the note of the TEE's app call, followed by the public
-inputs it covers:
+chain from public data, and the signature input is a fixed 32 bytes. The note of
+the TEE's app call carries the signature and that digest, and nothing else:
 
 ```text
-note = [64 byte Ed25519 signature][32 bytes per public input]
+note = [64 byte Ed25519 signature][32 byte SHA-512/256 digest]
 ```
 
-The program rebuilds the message from that note, hashes it with `sha512_256` and
-verifies the signature over the digest against the enclave's Ed25519 key, both
-pinned at compile time (`TMPL_ED25519_PUBKEY`). It
-also pins `sha256(verifier.pkv)` per method (`TMPL_ALLOWED_METHODS`), so an
-attestation the enclave made for one circuit cannot be reused for another, and
-the pool app id it may call or fund (`TMPL_POOL_APP_ID`).
+The logic sig checks the signature over the digest against the enclave's
+Ed25519 key, both pinned at compile time (`TMPL_ED25519_PUBKEY`). It never sees
+the proof's public inputs - they live in the grouped verifier transaction's note
+- so it cannot rebuild the message, and it does not try. It also allows only the
+three proof methods' selectors (`TMPL_ALLOWED_METHODS`) and the pool app id it
+may call or fund (`TMPL_POOL_APP_ID`).
 
-`spend`, `deposit` and `withdraw` then assert that the public inputs in the
-attestation are exactly the ones the verifier transaction approved. Without that
-comparison a valid attestation could be replayed with public inputs the enclave
-never signed, which is the one thing verifying the signature alone cannot
-prevent.
+`PrivacyPool` is what checks the digest was computed correctly. `spend`,
+`deposit` and `withdraw` rebuild
+`sha512_256(domain || sha256(verifier.pkv) || u32be count || public inputs)` from
+the verifier transaction's note, hash it with the `sha512_256` opcode, and
+refuse the call unless it equals the digest in the attestation. The key digest
+comes from the pool's own compile-time table (`TMPL_ALLOWED_METHODS` in
+`privacy_pool.algo.ts`, deployed through ARC-56 template variables), so an
+attestation the enclave made for one circuit cannot be reused for another, and
+one made for different public inputs cannot be replayed. That comparison is the
+one thing verifying the signature alone cannot prevent.
 
 Two consequences of an lsig sender:
 
@@ -914,7 +918,8 @@ Two consequences of an lsig sender:
   allowlisted as a TEE sender in its own right.
 - The enclave also produces an ML-DSA-65 signature over the same digest. The
   logic sig will verify that half too once the AVM can, which lengthens the
-  attestation prefix (`TEE_SIGNATURE_SIZE` in `privacy_pool.algo.ts`).
+  attestation prefix (`TEE_SIGNATURE_SIZE` / `TEE_DIGEST_SIZE` in
+  `privacy_pool.algo.ts`).
 
 ## Notes
 

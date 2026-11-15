@@ -27,18 +27,18 @@ import { TEE_SENDER_TEAL } from '../generated/TeeSenderTeal'
  * )
  * ```
  *
- * The `TeeSender` logic sig (see `contracts/tee_sender.algo.ts`) rebuilds that
- * message, hashes it with `sha512_256` and checks the signature over the digest,
- * so its address can be handed to `PrivacyPool.bootstrap` as the authorized TEE
- * sender. The signature travels in the note of the app call, followed by the
- * public inputs it covers:
+ * The note of the TEE's app call carries the signature and that digest:
  *
  * ```text
- * note = [64 byte signature][32 bytes per public input]
+ * note = [64 byte signature][32 byte digest]
  * ```
  *
- * `PrivacyPool` then asserts those public inputs are the ones the grouped
- * verifier transaction approved.
+ * The `TeeSender` logic sig (see `contracts/tee_sender.algo.ts`) checks the
+ * signature over the digest - it never sees the public inputs - so its address
+ * can be handed to `PrivacyPool.bootstrap` as the authorized TEE sender.
+ * `PrivacyPool` then rebuilds the message from the grouped verifier transaction's
+ * public inputs and its own pinned verifier-key digests, hashes it, and refuses
+ * the call unless that digest matches the note.
  */
 
 /** The domain tag the enclave prefixes to every statement it signs (`sgx-app/src/provekit.rs::MESSAGE_DOMAIN`) */
@@ -47,16 +47,23 @@ export const TEE_ATTESTATION_DOMAIN = new TextEncoder().encode('pq-privacy/sgx-a
 /** The Ed25519 signature that prefixes an attestation note */
 export const ED25519_SIGNATURE_SIZE = 64
 
-/** The size of one public input (a field element), or of a `sha256` verifier-key digest */
+/** The SHA-512/256 digest of the attested statement that follows the signature */
+export const TEE_ATTESTATION_DIGEST_SIZE = 32
+
+/** The size of one public input (a 32-byte field element) */
 export const FIELD_ELEMENT_SIZE = 32
+
+/** The size of `sha256(verifier.pkv)`: one slot of the `ALLOWED_METHODS` table */
+export const VERIFIER_KEY_DIGEST_SIZE = 32
 
 /**
  * ARC-4 signatures of the pool methods a TEE may authorize.
  *
- * The enclave only signs statements, not method calls, so the logic sig maps a
- * method selector to the verifier-key digest of the circuit that method expects.
- * Methods without a statement - `sealEpoch`, `bootstrap` - are not listed and
- * can never be called from the logic sig.
+ * The enclave only signs statements, not method calls, so each method is pinned
+ * to the verifier-key digest of the circuit it expects: the logic sig only
+ * allows these selectors, and the pool only accepts a digest computed under the
+ * matching key. Methods without a statement - `sealEpoch`, `bootstrap` - are not
+ * listed and can never be called from the logic sig.
  */
 export const POOL_TEE_METHODS = {
   deposit: 'deposit(txn,pay)void',
@@ -72,17 +79,19 @@ export function encodeTeeAttestationMessage(options: {
   publicInputs: Uint8Array
 }): Uint8Array {
   const { verifierKeyDigest, publicInputs } = options
-  if (verifierKeyDigest.length !== FIELD_ELEMENT_SIZE) {
-    throw new RangeError(`verifier key digest must be ${FIELD_ELEMENT_SIZE} bytes, got ${verifierKeyDigest.length}`)
+  if (verifierKeyDigest.length !== VERIFIER_KEY_DIGEST_SIZE) {
+    throw new RangeError(
+      `verifier key digest must be ${VERIFIER_KEY_DIGEST_SIZE} bytes, got ${verifierKeyDigest.length}`,
+    )
   }
   if (publicInputs.length % FIELD_ELEMENT_SIZE !== 0) {
     throw new RangeError(`public inputs must be a multiple of ${FIELD_ELEMENT_SIZE} bytes, got ${publicInputs.length}`)
   }
 
-  const message = new Uint8Array(TEE_ATTESTATION_DOMAIN.length + FIELD_ELEMENT_SIZE + 4 + publicInputs.length)
+  const message = new Uint8Array(TEE_ATTESTATION_DOMAIN.length + VERIFIER_KEY_DIGEST_SIZE + 4 + publicInputs.length)
   message.set(TEE_ATTESTATION_DOMAIN, 0)
   message.set(verifierKeyDigest, TEE_ATTESTATION_DOMAIN.length)
-  const publicInputCountOffset = TEE_ATTESTATION_DOMAIN.length + FIELD_ELEMENT_SIZE
+  const publicInputCountOffset = TEE_ATTESTATION_DOMAIN.length + VERIFIER_KEY_DIGEST_SIZE
   new DataView(message.buffer).setUint32(publicInputCountOffset, publicInputs.length / FIELD_ELEMENT_SIZE, false)
   message.set(publicInputs, publicInputCountOffset + 4)
   return message
@@ -90,22 +99,49 @@ export function encodeTeeAttestationMessage(options: {
 
 /**
  * The SHA-512/256 digest of an attestation message: the 32 bytes the enclave
- * signs and the logic sig recomputes with the `sha512_256` opcode.
+ * signs, the logic sig verifies and the pool recomputes with the `sha512_256`
+ * opcode.
  */
 export function teeAttestationDigest(message: Uint8Array): Uint8Array {
   return new Uint8Array(createHash('sha512-256').update(message).digest())
 }
 
-/** The note carrying an attestation: the signature followed by the public inputs it covers */
-export function teeAttestationNote(options: { signature: Uint8Array; publicInputs: Uint8Array }): Uint8Array {
-  const { signature, publicInputs } = options
+/** The note carrying an attestation: the signature followed by the digest it covers */
+export function teeAttestationNote(options: { signature: Uint8Array; digest: Uint8Array }): Uint8Array {
+  const { signature, digest } = options
   if (signature.length !== ED25519_SIGNATURE_SIZE) {
     throw new RangeError(`signature must be ${ED25519_SIGNATURE_SIZE} bytes, got ${signature.length}`)
   }
-  const note = new Uint8Array(signature.length + publicInputs.length)
+  if (digest.length !== TEE_ATTESTATION_DIGEST_SIZE) {
+    throw new RangeError(`digest must be ${TEE_ATTESTATION_DIGEST_SIZE} bytes, got ${digest.length}`)
+  }
+  const note = new Uint8Array(signature.length + digest.length)
   note.set(signature, 0)
-  note.set(publicInputs, signature.length)
+  note.set(digest, signature.length)
   return note
+}
+
+/**
+ * The `ALLOWED_METHODS` template variable of `PrivacyPool`:
+ * `(4 byte selector || sha256(verifier key))` per method the enclave may
+ * authorize.
+ *
+ * The pool uses this to rebuild the attested statement for the method being
+ * called, so its digest matches what the enclave signed.
+ */
+export function poolAllowedMethods(methods: TeeSenderMethod[]): Uint8Array {
+  const allowed = new Uint8Array(methods.length * (4 + VERIFIER_KEY_DIGEST_SIZE))
+  methods.forEach((method, index) => {
+    const offset = index * (4 + VERIFIER_KEY_DIGEST_SIZE)
+    if (method.verifierKeyDigest.length !== VERIFIER_KEY_DIGEST_SIZE) {
+      throw new RangeError(
+        `verifier key digest must be ${VERIFIER_KEY_DIGEST_SIZE} bytes, got ${method.verifierKeyDigest.length}`,
+      )
+    }
+    allowed.set(ABIMethod.fromSignature(method.signature).getSelector(), offset)
+    allowed.set(method.verifierKeyDigest, offset + 4)
+  })
+  return allowed
 }
 
 /** The PKCS#8 wrapper around a raw Ed25519 seed */
@@ -147,8 +183,8 @@ export function signTeeAttestation(options: {
   publicInputs: Uint8Array
 }): Uint8Array {
   const message = encodeTeeAttestationMessage(options)
-  const signature = signEd25519(teeAttestationDigest(message), options.secretKey)
-  return teeAttestationNote({ signature, publicInputs: options.publicInputs })
+  const digest = teeAttestationDigest(message)
+  return teeAttestationNote({ signature: signEd25519(digest, options.secretKey), digest })
 }
 
 /** A pool method the enclave may authorize */
@@ -162,7 +198,11 @@ export type TeeSenderMethod = {
 export type CompileTeeSenderOptions = {
   /** The enclave's Ed25519 public key */
   ed25519PublicKey: Uint8Array
-  /** The pool methods the enclave may authorize, each with its circuit's verifier-key digest */
+  /**
+   * The pool methods the enclave may authorize. Only their selectors are compiled
+   * into the logic sig; the verifier-key digests go into the pool's
+   * `ALLOWED_METHODS` template variable (see `poolAllowedMethods`).
+   */
   methods: TeeSenderMethod[]
   /** The `PrivacyPool` application id */
   poolAppId: bigint | number
@@ -195,9 +235,10 @@ function uintLiteral(value: bigint | number): string {
 /**
  * The `TeeSender` logic sig for one enclave key and one pool.
  *
- * The verifier-key digests are pinned at compile time, so a new circuit (or a
- * rebuilt verifier key) needs a newly compiled logic sig, and therefore a new
- * TEE sender address.
+ * The allowed method selectors are pinned at compile time, so a new method needs
+ * a newly compiled logic sig, and therefore a new TEE sender address. The pool is
+ * compiled against the matching verifier-key digests, so a new circuit (or a
+ * rebuilt verifier key) also needs a newly deployed pool.
  */
 export class TeeSender {
   private constructor(
@@ -217,16 +258,9 @@ export class TeeSender {
    * built one during development.
    */
   static async compile(algod: Algodv2, options: CompileTeeSenderOptions): Promise<TeeSender> {
-    const allowedMethods = new Uint8Array(
-      options.methods.length * (4 + FIELD_ELEMENT_SIZE),
-    )
+    const allowedMethods = new Uint8Array(options.methods.length * 4)
     options.methods.forEach((method, index) => {
-      const offset = index * (4 + FIELD_ELEMENT_SIZE)
-      if (method.verifierKeyDigest.length !== FIELD_ELEMENT_SIZE) {
-        throw new RangeError(`verifier key digest must be ${FIELD_ELEMENT_SIZE} bytes, got ${method.verifierKeyDigest.length}`)
-      }
-      allowedMethods.set(ABIMethod.fromSignature(method.signature).getSelector(), offset)
-      allowedMethods.set(method.verifierKeyDigest, offset + 4)
+      allowedMethods.set(ABIMethod.fromSignature(method.signature).getSelector(), index * 4)
     })
 
     let teal = options.teal ?? TEE_SENDER_TEAL

@@ -88,7 +88,13 @@ async function rejection(execute: Promise<unknown>): Promise<string> {
 beforeAll(async () => {
   await requireLocalnet()
 
-  const deployed = await deployApp(5_000_000n)
+  const methods = [
+    { signature: POOL_TEE_METHODS.deposit, verifierKeyDigest: DEPOSIT_KEY_DIGEST },
+    { signature: POOL_TEE_METHODS.spend, verifierKeyDigest: SPEND_KEY_DIGEST },
+    { signature: POOL_TEE_METHODS.withdraw, verifierKeyDigest: WITHDRAW_KEY_DIGEST },
+  ]
+
+  const deployed = await deployApp({ funding: 5_000_000n, methods })
   appClient = deployed.appClient
   appAddress = deployed.appAddress
   creator = deployed.creator
@@ -98,11 +104,7 @@ beforeAll(async () => {
 
   tee = await TeeSender.compile(localnet.algod, {
     ed25519PublicKey: enclave.addr.publicKey,
-    methods: [
-      { signature: POOL_TEE_METHODS.deposit, verifierKeyDigest: DEPOSIT_KEY_DIGEST },
-      { signature: POOL_TEE_METHODS.spend, verifierKeyDigest: SPEND_KEY_DIGEST },
-      { signature: POOL_TEE_METHODS.withdraw, verifierKeyDigest: WITHDRAW_KEY_DIGEST },
-    ],
+    methods,
     poolAppId: appClient.appId,
   })
 
@@ -267,8 +269,9 @@ describe('TeeSender logic sig', () => {
     const substituted = depositNote({ utxoLeaf: 1_104n, depositAmount: 200_000n })
     const zkVerifierTxn = await verifierNoteTxn(verifier, substituted)
 
-    // A valid attestation, but of a different statement: the logic sig accepts it
-    // and the pool is what refuses to act on inputs the enclave never signed.
+    // A valid attestation, but of a different statement: the logic sig only sees
+    // the digest and accepts it, and the pool is what refuses to act on inputs
+    // the enclave never signed.
     await expect(
       feePayerPayment()
         .addMethodCall(
@@ -283,7 +286,7 @@ describe('TeeSender logic sig', () => {
           }),
         )
         .execute(localnet.algod),
-    ).rejects.toThrow(/TEE attestation covers different public inputs/)
+    ).rejects.toThrow(/TEE attestation digest does not match the verifier's public inputs/)
   })
 
   it('rejects an attestation for a circuit the method does not use', async () => {
@@ -298,8 +301,9 @@ describe('TeeSender logic sig', () => {
     const zkVerifierTxn = await verifierNoteTxn(verifier, publicInputs)
     const ownerAuth = await signerPayment(user, appAddress)
 
-    // `spend` is pinned to the spend circuit's verifier key, so an attestation the
-    // enclave made for the deposit circuit cannot be replayed here.
+    // `spend` is pinned to the spend circuit's verifier key, so the pool rebuilds
+    // the digest under that key and an attestation the enclave made for the
+    // deposit circuit cannot be replayed here.
     const reason = await rejection(
       feePayerPayment()
         .addMethodCall(
@@ -317,7 +321,7 @@ describe('TeeSender logic sig', () => {
         .addPayment(feeCoverage())
         .execute(localnet.algod),
     )
-    expect(reason).toMatch(/TEE attestation signature is invalid/)
+    expect(reason).toMatch(/TEE attestation digest does not match the verifier's public inputs/)
   })
 
   it('rejects methods the enclave cannot attest to', async () => {

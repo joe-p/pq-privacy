@@ -25,7 +25,13 @@ import {
   type WithdrawInputs,
 } from 'algorand-ultrahonk-sdk'
 import { PrivacyPoolClient } from '../generated/PrivacyPoolClient'
-import { encodeTeeAttestationMessage, POOL_TEE_METHODS, TeeSender, teeAttestationNote } from '../src/tee-sender'
+import {
+  encodeTeeAttestationMessage,
+  POOL_TEE_METHODS,
+  TeeSender,
+  teeAttestationDigest,
+  teeAttestationNote,
+} from '../src/tee-sender'
 import {
   bootstrap,
   currentEpoch,
@@ -188,7 +194,7 @@ beforeAll(async () => {
   recipient = await localnet.generateAccount({ fund: 0n })
   feePayer = await localnet.generateAccount({ fund: 10_000_000n })
 
-  const deployed = await deployApp(5_000_000n)
+  const deployed = await deployApp({ funding: 5_000_000n })
   appClient = deployed.appClient
   appAddress = deployed.appAddress
   tee = deployed.sender
@@ -561,8 +567,8 @@ function depositProverToml(inputs: DepositInputs): string {
  * which is what the enclave verifies before it signs, and with UltraHonk, which
  * is what the pool's verifier transaction proves on chain - and both proofs must
  * commit to the same public inputs. The enclave's signature is then carried by
- * the `TeeSender` logic sig, which pins the enclave's Ed25519 key and
- * `sha256(verifier.pkv)`.
+ * the `TeeSender` logic sig, which pins the enclave's Ed25519 key, and the pool,
+ * which pins `sha256(verifier.pkv)` per method.
  *
  * This needs `cargo`, `nargo` and `provekit-cli`, so it is skipped when they are
  * not installed.
@@ -581,7 +587,7 @@ describe.skipIf(!sgxToolchainAvailable())('TEE attestation over the sgx-app sock
   let statement: Uint8Array
   /** What the enclave signed, and its signature over it */
   let attestation: Attestation
-  /** The note the TEE call carries: the signature, then the public inputs it covers */
+  /** The note the TEE call carries: the signature, then the digest it covers */
   let attestationNote: Uint8Array
   let attestedProof: Proof
 
@@ -596,10 +602,6 @@ describe.skipIf(!sgxToolchainAvailable())('TEE attestation over the sgx-app sock
       workDir: workspace,
     })
 
-    const deployed = await deployApp(5_000_000n)
-    attestedApp = deployed.appClient
-    attestedAppAddress = deployed.appAddress
-    attestedCreator = deployed.creator
     depositor = await localnet.generateAccount({ fund: 200_000_000n })
 
     // The record the enclave will attest to: one deposit note
@@ -629,18 +631,29 @@ describe.skipIf(!sgxToolchainAvailable())('TEE attestation over the sgx-app sock
     expect(provekit.publicInputs).toEqual(statement)
     expect(attestedProof.publicInputs).toEqual(statement)
 
-    // The enclave verifies the ProveKit proof and signs the statement it proves
+    // The enclave verifies the ProveKit proof and signs the digest of the
+    // statement it proves
     attestation = await enclave.verifyAndSign(provekit)
     const verifierKeyDigest = createHash('sha256').update(provekit.verifierKey).digest()
     expect(attestation.message).toEqual(
       encodeTeeAttestationMessage({ verifierKeyDigest, publicInputs: statement }),
     )
+    const attestationDigest = teeAttestationDigest(attestation.message)
     attestationNote = teeAttestationNote({
       signature: attestation.ed25519Signature,
-      publicInputs: statement,
+      digest: attestationDigest,
     })
 
-    // The logic sig pins the enclave's key, the circuit's verifier key and the pool
+    // The pool is compiled with the circuit's verifier-key digest, which is what
+    // its attestation check rebuilds the signed digest from
+    const deployed = await deployApp({
+      funding: 5_000_000n,
+      methods: [{ signature: POOL_TEE_METHODS.deposit, verifierKeyDigest }],
+    })
+    attestedApp = deployed.appClient
+    attestedAppAddress = deployed.appAddress
+    attestedCreator = deployed.creator
+
     tee = await TeeSender.compile(localnet.algod, {
       ed25519PublicKey: enclave.ed25519PublicKey,
       methods: [{ signature: POOL_TEE_METHODS.deposit, verifierKeyDigest }],
@@ -718,7 +731,7 @@ describe.skipIf(!sgxToolchainAvailable())('TEE attestation over the sgx-app sock
             }),
           )
           .execute(localnet.algod),
-      ).rejects.toThrow(/TEE attestation covers different public inputs/)
+      ).rejects.toThrow(/TEE attestation digest does not match the verifier's public inputs/)
     },
     TEST_TIMEOUT,
   )

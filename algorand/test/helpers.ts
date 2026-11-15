@@ -6,7 +6,7 @@ import {
   fieldToHex,
   type Field,
 } from 'algorand-ultrahonk-sdk'
-import { signTeeAttestation } from '../src/tee-sender'
+import { POOL_TEE_METHODS, poolAllowedMethods, signTeeAttestation, type TeeSenderMethod } from '../src/tee-sender'
 import { PrivacyPoolClient } from '../generated/PrivacyPoolClient'
 
 /** LocalNet, shared by the contract test suites */
@@ -36,12 +36,23 @@ export type AccountLike = { address: algosdk.Address }
  */
 export const enclave = algosdk.generateAccount()
 
-/** A stand-in `sha256(verifier.pkv)`: the logic sig pins it, nothing else depends on it */
+/** A stand-in `sha256(verifier.pkv)`: the pool pins it per method, nothing else depends on it */
 export const TEST_VERIFIER_KEY_DIGEST = new Uint8Array(32).fill(0x5a)
 
 /**
+ * The methods the proof-less suites pin: every pool method mapped to the same
+ * stand-in verifier-key digest, which is what `teeAttestation` signs with by
+ * default.
+ */
+export const TEST_TEE_METHODS: TeeSenderMethod[] = [
+  { signature: POOL_TEE_METHODS.deposit, verifierKeyDigest: TEST_VERIFIER_KEY_DIGEST },
+  { signature: POOL_TEE_METHODS.spend, verifierKeyDigest: TEST_VERIFIER_KEY_DIGEST },
+  { signature: POOL_TEE_METHODS.withdraw, verifierKeyDigest: TEST_VERIFIER_KEY_DIGEST },
+]
+
+/**
  * The note a TEE call carries: the enclave's Ed25519 signature over the SHA-512/256
- * digest of the attestation statement, followed by the public inputs themselves.
+ * digest of the attestation statement, followed by that digest.
  */
 export function teeAttestation(
   publicInputs: Uint8Array,
@@ -105,7 +116,19 @@ export async function getProoflessVerifier(): Promise<Account> {
   return prooflessVerifier
 }
 
-export async function deployApp(funding = 5_000_000n): Promise<DeployedApp> {
+export type DeployAppOptions = {
+  /** ALGO sent to the app account so it can pay box MBRs */
+  funding?: bigint
+  /**
+   * The methods the pool will accept an enclave attestation for, each with the
+   * verifier-key digest it is pinned to. Defaults to `TEST_TEE_METHODS`.
+   */
+  methods?: TeeSenderMethod[]
+}
+
+export async function deployApp(options: DeployAppOptions = {}): Promise<DeployedApp> {
+  const funding = options.funding ?? 5_000_000n
+  const methods = options.methods ?? TEST_TEE_METHODS
   const creator = await localnet.generateAccount({ fund: 10_000_000n })
   // The authorized sender starts with no ALGO. Calls that spend pool funds use
   // the app's fee-coverage path, so the sender never needs its own balance.
@@ -115,6 +138,9 @@ export async function deployApp(funding = 5_000_000n): Promise<DeployedApp> {
   const { appClient, appAddress } = await PrivacyPoolClient.create.bare({
     algod: localnet.algod,
     sender: creator,
+    // The pool rebuilds the attested digest itself, so the verifier-key digests
+    // are pinned into the app at deploy time.
+    templateVariables: { ALLOWED_METHODS: poolAllowedMethods(methods) },
   })
 
   // The app account pays the MBR for the tree boxes and nullifier boxes.

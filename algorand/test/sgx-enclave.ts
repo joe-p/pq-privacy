@@ -110,7 +110,10 @@ export type VerifyAndSignRequest = {
 
 /** The message the enclave attested, and both signatures over its SHA-512/256 digest */
 export type Attestation = {
-  /** The attested statement: `domain || sha256(verifier key) || u32be count || public inputs` */
+  /**
+   * The attested statement: `domain || sha256(verifier key) || u32be count || public inputs`.
+   * A TEE call's note carries only `[signature][sha512_256(message)]`.
+   */
   message: Uint8Array
   mldsaSignature: Uint8Array
   ed25519Signature: Uint8Array

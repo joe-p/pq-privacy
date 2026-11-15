@@ -628,7 +628,7 @@ describe("PrivacyPool e2e", () => {
     // needs, then add two 1-ALGO deposits. Sealing would have to consume note
     // backing to pay for the epoch box.
     const { appClient, creator, sender, appAddress } =
-      await deployApp(1_500_000n);
+      await deployApp({ funding: 1_500_000n });
     await bootstrap(appClient, creator, [sender]);
 
     await deposit(appClient, creator, sender, {

@@ -19,11 +19,11 @@ import {
  * (`teeSenders`), and the enclave holds the only key that can send them. When
  * that account is this logic sig instead of an Ed25519 account, *anyone* can
  * submit transactions from it, so the program has to re-establish the enclave's
- * authorization itself: it approves a call only if the enclave signed the
- * statement the call acts on.
+ * authorization itself: it approves a call only if the enclave signed a digest
+ * that `PrivacyPool` then matches against the statement the call acts on.
  *
- * The enclave (`sgx-app`, command `0x03`) verifies a ProveKit proof and then
- * signs the SHA-512/256 digest of this message (see
+ * The enclave (`sgx-app`, command `0x03`) verifies a ProveKit proof and signs
+ * the SHA-512/256 digest of this message (see
  * `provekit.rs::encode_message` and `provekit.rs::attestation_digest`):
  *
  * ```text
@@ -35,32 +35,29 @@ import {
  * )
  * ```
  *
- * The proof itself is not signed, so the whole message can be rebuilt on chain
- * from public data, and the enclave's signature input stays 32 bytes no matter
- * how large the public statement is. The signature is carried in the note of
- * the tee's application call, followed by a copy of the public inputs:
+ * The note of the TEE's app call carries that digest next to the signature:
  *
  * ```text
- * note = [64 byte Ed25519 signature][32 bytes per public input]
+ * note = [64 byte Ed25519 signature][32 byte SHA-512/256 digest]
  * ```
  *
- * The program rebuilds the message from that note, hashes it with `sha512_256`
- * and verifies the signature over that digest against the enclave's pinned
- * Ed25519 key. The pool additionally asserts that the public inputs in the note
- * are the ones the grouped verifier transaction approved, which is what stops
- * an attestation from being replayed against different public inputs.
+ * A logic sig never sees the proof's public inputs - they live in the grouped
+ * verifier transaction's note - so it cannot rebuild the message. It only checks
+ * that the enclave signed the digest in the note. `PrivacyPool` recomputes the
+ * digest from the verifier transaction's public inputs and its pinned
+ * verifier-key digest, and refuses the call unless the two match; that is what
+ * stops an attestation from being replayed against different public inputs or
+ * another circuit.
  *
- * `MESSAGE_DOMAIN`, the message layout and the `sha512_256` digest must stay in
- * sync with `sgx-app`. The enclave also produces an ML-DSA-65 signature per
- * statement; that half will be verified here (and will lengthen the attestation
- * prefix) once the AVM exposes ML-DSA verification.
+ * The enclave also produces an ML-DSA-65 signature per statement; that half will
+ * be verified here (and will lengthen the attestation prefix) once the AVM
+ * exposes ML-DSA verification.
  *
  * Template variables:
  *  - `TMPL_ED25519_PUBKEY`: the enclave's Ed25519 public key (32 bytes).
- *  - `TMPL_ALLOWED_METHODS`: `(4 byte ARC-4 selector || 32 byte sha256 of the
- *    circuit's ProveKit verifier key)` pairs, one per pool method the enclave may
- *    authorize. Pinning the digest is what makes the enclave's signature cover a
- *    statement about a known circuit rather than any circuit a caller chooses.
+ *  - `TMPL_ALLOWED_METHODS`: the 4 byte ARC-4 selector of every pool method the
+ *    enclave may authorize. Anything else - `sealEpoch`, `bootstrap`, ... - has
+ *    no statement for the enclave to sign and is refused here.
  *  - `TMPL_POOL_APP_ID`: the `PrivacyPool` application id. The logic sig can only
  *    ever call (or fund) that app.
  */
@@ -101,52 +98,31 @@ export class TeeSender extends LogicSig {
     // `sealEpoch`, `bootstrap`, ... - has no statement for the enclave to sign,
     // and would be authorized by nothing if it were allowed here.
     assert(Txn.numAppArgs > 0, "missing method selector");
-    const verifierKeyDigest = allowedVerifierKeyDigest(
-      op.extract(Txn.applicationArgs(0), 0, SELECTOR_SIZE),
-    );
+    assertAllowedMethod(op.extract(Txn.applicationArgs(0), 0, SELECTOR_SIZE));
 
     const note = Txn.note;
     assert(
-      note.length >= ED25519_SIGNATURE_SIZE + FIELD_ELEMENT_SIZE,
+      note.length === ED25519_SIGNATURE_SIZE + DIGEST_SIZE,
       "missing TEE attestation",
-    );
-    const publicInputsLength: uint64 = note.length - ED25519_SIGNATURE_SIZE;
-    assert(
-      publicInputsLength % FIELD_ELEMENT_SIZE === 0,
-      "public inputs must be whole field elements",
     );
 
     const signature = op.extract(note, 0, ED25519_SIGNATURE_SIZE);
-    const publicInputs = op.extract(note, ED25519_SIGNATURE_SIZE);
-    const publicInputCount: uint64 = publicInputsLength / FIELD_ELEMENT_SIZE;
+    const digest = op.extract(note, ED25519_SIGNATURE_SIZE, DIGEST_SIZE);
 
-    // Rebuild the exact message whose digest the enclave signed, from public
-    // data only
-    const message = MESSAGE_DOMAIN.concat(verifierKeyDigest)
-      .concat(op.extract(op.itob(publicInputCount), 4, 4))
-      .concat(publicInputs);
-
+    // The enclave signed this digest. `PrivacyPool` is what proves the digest
+    // belongs to the public inputs the grouped verifier transaction approved.
     assert(
-      op.ed25519verifyBare(
-        op.sha512_256(message),
-        signature,
-        enclavePublicKey(),
-      ),
+      op.ed25519verifyBare(digest, signature, enclavePublicKey()),
       "TEE attestation signature is invalid",
     );
     return true;
   }
 }
 
-/** Domain tag the enclave prefixes to every statement it signs (`sgx-app/src/provekit.rs::MESSAGE_DOMAIN`) */
-const MESSAGE_DOMAIN = Bytes.fromHex(
-  "70712d707269766163792f7367782d6170702f70726f76656b69742d7665726966792f7633", // pq-privacy/sgx-app/provekit-verify/v3
-);
-
 /** The Ed25519 signature prefix of an attestation note */
 const ED25519_SIGNATURE_SIZE: uint64 = 64;
-/** The size of one public input (a field element), or of a `sha256` verifier-key digest */
-const FIELD_ELEMENT_SIZE: uint64 = 32;
+/** The SHA-512/256 digest the note carries after the signature */
+const DIGEST_SIZE: uint64 = 32;
 /** An ARC-4 method selector */
 const SELECTOR_SIZE: uint64 = 4;
 
@@ -155,7 +131,7 @@ function enclavePublicKey(): bytes {
   return TemplateVar<bytes>("ED25519_PUBKEY");
 }
 
-/** `selector || sha256(verifier key)` for every method the enclave may authorize */
+/** The ARC-4 selectors of every method the enclave may authorize */
 function allowedMethods(): bytes {
   return TemplateVar<bytes>("ALLOWED_METHODS");
 }
@@ -175,29 +151,22 @@ function poolAppAddress(): bytes {
   return op.sha512_256(Bytes("appID").concat(op.itob(poolAppId())));
 }
 
-/**
- * The pinned verifier-key digest for a method selector, or a failed assert if
- * the method is not one the enclave may authorize.
- */
-function allowedVerifierKeyDigest(selector: bytes): bytes {
+/** Fail unless the method selector is one the enclave may authorize */
+function assertAllowedMethod(selector: bytes): void {
   const methods = allowedMethods();
   assert(
-    methods.length % (SELECTOR_SIZE + FIELD_ELEMENT_SIZE) === 0,
+    methods.length % SELECTOR_SIZE === 0,
     "invalid allowed methods",
   );
 
-  let digest = Bytes();
+  let allowed = false;
   let index: uint64 = 0;
   while (index < methods.length) {
     if (op.extract(methods, index, SELECTOR_SIZE) === selector) {
-      digest = op.extract(methods, index + SELECTOR_SIZE, FIELD_ELEMENT_SIZE);
+      allowed = true;
     }
-    index += SELECTOR_SIZE + FIELD_ELEMENT_SIZE;
+    index += SELECTOR_SIZE;
   }
 
-  assert(
-    digest.length === FIELD_ELEMENT_SIZE,
-    "method is not authorized by the enclave",
-  );
-  return digest;
+  assert(allowed, "method is not authorized by the enclave");
 }

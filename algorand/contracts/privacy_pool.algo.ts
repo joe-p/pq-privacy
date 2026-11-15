@@ -4,6 +4,7 @@ import {
   Box,
   BoxMap,
   bytes,
+  Bytes,
   contract,
   Contract,
   FixedArray,
@@ -12,6 +13,7 @@ import {
   gtxn,
   itxn,
   op,
+  TemplateVar,
   TransactionType,
   Txn,
   uint64,
@@ -37,6 +39,9 @@ const BN254_MOD = BigUint(
 /** The size of one public input: a 32-byte field element */
 const FIELD_ELEMENT_SIZE = 32;
 
+/** The size of one `sha256(verifier.pkv)` slot in the `ALLOWED_METHODS` table */
+const VERIFIER_KEY_DIGEST_SIZE = 32;
+
 /**
  * The number of public-input signals each pool circuit commits to.
  *
@@ -53,14 +58,28 @@ const WITHDRAW_SIGNALS: uint64 = 12;
 const INPUT_COUNT: uint64 = 2;
 
 /**
- * The prefix of a TEE call's note: the enclave's signature over the statement it
- * verified. The attested public inputs follow it, so the note is
- * `[signature][public inputs]`.
+ * The prefix of a TEE call's note: the enclave's Ed25519 signature over the
+ * SHA-512/256 digest of the statement it verified. The digest follows it, so a
+ * TEE call's note is `[signature][digest]`.
  *
  * Ed25519 is 64 bytes. The enclave also produces an ML-DSA-65 signature over the
- * same statement, which will extend this prefix once the AVM can verify it.
+ * same digest, which will extend this prefix once the AVM can verify it.
  */
 const TEE_SIGNATURE_SIZE: uint64 = 64;
+
+/** The SHA-512/256 digest of the attested statement that follows the signature */
+const TEE_DIGEST_SIZE: uint64 = 32;
+
+/** An ARC-4 method selector */
+const SELECTOR_SIZE: uint64 = 4;
+
+/**
+ * Domain tag the enclave prefixes to every statement it signs
+ * (`sgx-app/src/provekit.rs::MESSAGE_DOMAIN`).
+ */
+const MESSAGE_DOMAIN = Bytes.fromHex(
+  "70712d707269766163792f7367782d6170702f70726f76656b69742d7665726966792f7633", // pq-privacy/sgx-app/provekit-verify/v3
+);
 
 const UTXO_TREE_STATE = "us";
 const UTXO_TREE_ROOT_CACHE = "uc";
@@ -121,8 +140,9 @@ export class PrivacyPool extends Contract {
   // Accounts authorized to submit state-changing calls, fixed when the app is
   // bootstrapped. There is no way to add or remove one afterwards, so replacing a
   // TEE means deploying a new app. The TEE sender is normally the `TeeSender`
-  // logic sig, whose program verifies the enclave's attestation of the public
-  // inputs each call acts on.
+  // logic sig, whose program verifies the enclave's signature over the attested
+  // digest; `assertTeeAttestation` then matches that digest to the public inputs
+  // each call acts on.
   teeSenders = BoxMap<Account, bytes<0>>({ keyPrefix: "s" });
 
   // The HonkVerifier logic sig addresses allowed to verify a proof in the same
@@ -224,17 +244,21 @@ export class PrivacyPool extends Contract {
   }
 
   /**
-   * Assert the TEE call is accompanied by the enclave's attestation of exactly the
-   * public inputs the verifier transaction approved.
+   * Assert the TEE call carries an attestation of exactly the public inputs the
+   * verifier transaction approved.
    *
    * The TEE sender is normally the `TeeSender` logic sig, and anyone can submit
-   * transactions from a logic sig's address. Its program re-establishes the
-   * enclave's authorization by verifying the enclave's signature over the
-   * statement `(verifier key digest, public inputs)` that it rebuilds from its own
-   * note. Verifying the signature alone is not enough: without this check a valid
-   * attestation could be replayed with public inputs the enclave never signed.
-   * Comparing them against the verifier's note closes that gap, because the
-   * verifier logic sig only approves notes it has proven.
+   * transactions from a logic sig's address. That program re-establishes the
+   * enclave's authorization by checking the enclave's Ed25519 signature over the
+   * digest in this call's note, but it never sees the proof's public inputs - they
+   * live in the grouped verifier transaction's note - so the digest alone says
+   * nothing about what was proven.
+   *
+   * Rebuilding the signed statement here closes that gap. The enclave signs
+   * `sha512_256(domain || sha256(verifier.pkv) || u32be count || public inputs)`,
+   * so if the note's digest equals the digest of the public inputs the grouped
+   * verifier transaction approved, under the key digest pinned for this method,
+   * the enclave must have attested exactly those inputs for exactly that circuit.
    *
    * The note layout is required of every TEE sender, so a call reads the same way
    * whether the enclave's key signed it directly or through the logic sig.
@@ -243,16 +267,27 @@ export class PrivacyPool extends Contract {
     const attestation = Txn.note;
 
     assert(
-      attestation.length === TEE_SIGNATURE_SIZE + txnFromZkVerifier.note.length,
-      "TEE attestation does not carry the proof's public inputs",
+      attestation.length === TEE_SIGNATURE_SIZE + TEE_DIGEST_SIZE,
+      "missing TEE attestation",
     );
+
+    // Rebuild the statement the enclave signed from public data only: the
+    // grouped verifier transaction's public inputs, the verifier-key digest this
+    // method is pinned to, and the signal count the enclave includes.
+    const publicInputs = txnFromZkVerifier.note;
+    const message = MESSAGE_DOMAIN.concat(methodVerifierKeyDigest())
+      .concat(
+        op.extract(op.itob(publicInputs.length / FIELD_ELEMENT_SIZE), 4, 4),
+      )
+      .concat(publicInputs);
+
+    // Only the digest is attested. Recomputing it here is what binds the
+    // enclave's signature to the public inputs the verifier transaction proved,
+    // so a valid attestation cannot be replayed with different inputs.
     assert(
-      op.extract(
-        attestation,
-        TEE_SIGNATURE_SIZE,
-        txnFromZkVerifier.note.length,
-      ) === txnFromZkVerifier.note,
-      "TEE attestation covers different public inputs",
+      op.extract(attestation, TEE_SIGNATURE_SIZE, TEE_DIGEST_SIZE) ===
+        op.sha512_256(message),
+      "TEE attestation digest does not match the verifier's public inputs",
     );
   }
 
@@ -590,4 +625,50 @@ export class PrivacyPool extends Contract {
 
     this.maybeCoverFee(poolFee - nullifierMbr);
   }
+}
+
+/**
+ * `selector || sha256(verifier key)` for every method the enclave may authorize,
+ * pinned at compile time (`TMPL_ALLOWED_METHODS`).
+ *
+ * The attestation only carries a digest, and the enclave verifies proofs against
+ * a caller-supplied verifier key. Pinning the key digest per method is what ties
+ * the digest this contract recomputes to a known circuit.
+ */
+function allowedMethods(): bytes {
+  return TemplateVar<bytes>("ALLOWED_METHODS");
+}
+
+/**
+ * The pinned verifier-key digest of the method this call is invoking.
+ *
+ * The selector is the first 4 bytes of the first app arg, which every ABI method
+ * call carries.
+ */
+function methodVerifierKeyDigest(): bytes {
+  const selector = op.extract(Txn.applicationArgs(0), 0, SELECTOR_SIZE);
+  const methods = allowedMethods();
+  assert(
+    methods.length % (SELECTOR_SIZE + VERIFIER_KEY_DIGEST_SIZE) === 0,
+    "invalid allowed methods",
+  );
+
+  let digest = Bytes();
+  let index: uint64 = 0;
+  while (index < methods.length) {
+    if (op.extract(methods, index, SELECTOR_SIZE) === selector) {
+      digest = op.extract(
+        methods,
+        index + SELECTOR_SIZE,
+        VERIFIER_KEY_DIGEST_SIZE,
+      );
+    }
+    index += SELECTOR_SIZE + VERIFIER_KEY_DIGEST_SIZE;
+  }
+
+  assert(
+    digest.length === VERIFIER_KEY_DIGEST_SIZE,
+    "method is not authorized by the enclave",
+  );
+  return digest;
 }
