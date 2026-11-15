@@ -764,7 +764,7 @@ implementation when building a real tree/witness service.
 The Algorand contract in `algorand/contracts/privacy_pool.algo.ts` exposes:
 
 ```text
-bootstrap(teeSenders, zkVerifiers, teeThreshold)
+bootstrap(teeVerifiers, zkVerifiers, teeThreshold)
 stageDeposit(zkVerifierTxn, mbrPayment)
 stageSpend(zkVerifierTxn, mbrPayment)
 stageWithdraw(zkVerifierTxn, mbrPayment)
@@ -782,11 +782,11 @@ A statement is processed in two phases:
    public inputs in the pool's `pendingStatements` box map under the digest the
    enclave will sign. Staging is permissionless: the grouped verifier
    transaction is the only authorization. The stager pays the pending box's MBR.
-2. **Attest and apply.** Each bootstrapped `TeeSender` logic sig submits its own
+2. **Attest and apply.** Each bootstrapped `TeeVerifier` logic sig submits its own
    group with a call to `deposit`, `spend` or `withdraw`. The logic sig checks
    the enclave's signature over the digest in the note; the pool loads the
    pending statement for that digest, checks it belongs to this apply method,
-   and records that sender's attestation. Until the bootstrap threshold is
+   and records that verifier's attestation. Until the bootstrap threshold is
    reached, the call succeeds without changing the tree, nullifiers, liability
    or balances. The call that reaches the threshold deletes the box, refunds its
    MBR to the stager, and performs the tree, nullifier, liability and payment
@@ -820,25 +820,25 @@ subtree frontier - lives in the tree's `state` box rather than in global state,
 so a tree operation costs one box read and one box write and the app's declared
 schema stays free of tree storage.
 
-The authorized TEE senders and the N-of-M `teeThreshold` are stored separately
+The authorized TEE verifiers and the N-of-M `teeThreshold` are stored separately
 from the app creator and are supplied as arguments to `bootstrap`. They can be
 any accounts, not necessarily the creator. The set and threshold are fixed at
-bootstrap: there is no way to add, remove or re-threshold a sender afterwards,
+bootstrap: there is no way to add, remove or re-threshold a verifier afterwards,
 so replacing a TEE or changing the quorum means deploying a new app. Duplicate
-sender addresses are rejected. The apply methods (`deposit`, `spend`,
+verifier addresses are rejected. The apply methods (`deposit`, `spend`,
 `withdraw` and the test-only `sealEpoch`) require the caller to be one of the
-bootstrapped senders. `sealEpoch` is a partial-epoch test helper and stays
-single-sender; it has no pending statement to threshold. The `stage*` methods
+bootstrapped verifiers. `sealEpoch` is a partial-epoch test helper and stays
+single-verifier; it has no pending statement to threshold. The `stage*` methods
 are deliberately permissionless: their only authorization is the grouped
 UltraHonk verifier transaction and the pinned public-input layout.
 
-Each TEE sender is normally a `TeeSender` logic sig in
-`algorand/contracts/tee_sender.algo.ts`, whose address is handed to `bootstrap`.
+Each TEE verifier is normally a `TeeVerifier` logic sig in
+`algorand/contracts/tee_verifier.algo.ts`, whose address is handed to `bootstrap`.
 Its program verifies the enclave's signature over the attestation digest, so a
 call from that address only succeeds when that enclave attested to the statement
-the apply call acts on (see [The TEE sender attests to the public inputs](#the-tee-sender-attests-to-the-public-inputs)).
-Every sender submits an independent call, and the pool counts distinct senders
-until the bootstrap threshold is reached.
+the apply call acts on (see [The TEE verifier attests to the public inputs](#the-tee-verifier-attests-to-the-public-inputs)).
+Every verifier submits an independent call, and the pool counts distinct
+verifiers until the bootstrap threshold is reached.
 
 ### Proofs are checked on chain, then staged
 
@@ -872,7 +872,7 @@ and creates `pendingStatements[digest]`. The value is
 
 The action binds the statement to one apply method, and the stager is the
 account the pending box MBR is refunded to. `remaining` starts at the bootstrap
-threshold. `bitmap` has one bit per bootstrapped TEE sender; a sender can set
+threshold. `bitmap` has one bit per bootstrapped TEE verifier; a verifier can set
 only its own bit, so one captured attestation cannot be replayed to satisfy the
 quorum. No root, nullifier, leaf, fee, owner address or amount is passed as an
 apply argument, so a relayer cannot submit values the proof never authorised.
@@ -920,7 +920,7 @@ payout destination visible in the call.
   commitment, checks that the app retains its box minimum balance, and pays the
   withdrawal amount to `recipient` with an inner payment.
 - `spend` and `withdraw` use the public fee to cover nullifier box MBR, then pass
-  any excess to the existing grouped fee-coverage helper. A sender with no ALGO
+  any excess to the existing grouped fee-coverage helper. A verifier with no ALGO
   can therefore submit these calls when the next transaction in the group is a
   zero-amount payment back to the app.
 - `spend` and `withdraw` take `utxoOwnerChainAddressTxn`, a grouped transaction
@@ -936,7 +936,7 @@ so rotating the tree never makes unspent notes unspendable.
 
 ### Reference limit and the access list
 
-A spend or withdrawal apply call touches the authorized-sender box, the pending
+A spend or withdrawal apply call touches the authorized-verifier box, the pending
 box, two nullifier boxes, and the tree's state, root-cache and zero-hash boxes.
 A sealed epoch adds an epoch box, and a withdrawal adds the recipient and stager
 accounts. That is more than the legacy limit of eight accounts, apps, assets and
@@ -951,7 +951,7 @@ to populate a box into the access-list transaction and fails.
 
 The resources to list are:
 
-- the `teeSenders` box (`"s" || TEE sender`);
+- the `teeVerifiers` box (`"t" || TEE verifier`);
 - the pending box (`"p" || note digest`);
 - the two nullifier boxes (`"n" || nullifier`);
 - the tree's `"us"`, `"uc"` and `"uz"` boxes;
@@ -963,10 +963,10 @@ The resources to list are:
 `algorand/src/pool.ts::poolApplyAccessList` builds this list; the tests wrap it
 with their default verifier-key digest in `test/helpers.ts::applyAccessList`.
 
-### The TEE sender attests to the public inputs
+### The TEE verifier attests to the public inputs
 
 A logic sig's address is derived from its program, so anyone can submit
-transactions from it. The `TeeSender` program therefore re-establishes the
+transactions from it. The `TeeVerifier` program therefore re-establishes the
 enclave's authorization itself: it approves a call only if the enclave signed a
 digest, which the pool then matches against the statement the call acts on.
 
@@ -1009,18 +1009,18 @@ attestation the enclave made for one circuit cannot be reused for another, and
 one made for different public inputs cannot be replayed. That comparison is the
 one thing verifying the signature alone cannot prevent.
 
-The pool also enforces N-of-M quorum. Each bootstrapped sender has a bitmap index,
-and an apply call sets only that sender's bit and decrements the pending box's
-remaining counter. A replayed attestation from the same sender fails because its
-bit is already set, so reaching the threshold requires N distinct bootstrapped
-senders. The call that reaches zero commits the statement.
+The pool also enforces N-of-M quorum. Each bootstrapped verifier has a bitmap
+index, and an apply call sets only that verifier's bit and decrements the pending
+box's remaining counter. A replayed attestation from the same verifier fails
+because its bit is already set, so reaching the threshold requires N distinct
+bootstrapped verifiers. The call that reaches zero commits the statement.
 
 The pending box reserves `ceil(M/8)` bitmap bytes plus the header and public
-inputs, where M is the number of bootstrapped senders. The stager pays that MBR
-once with the stage call; it is refunded on commit. `bootstrap` rejects a sender
+inputs, where M is the number of bootstrapped verifiers. The stager pays that MBR
+once with the stage call; it is refunded on commit. `bootstrap` rejects a verifier
 set whose largest pending box would exceed the AVM box limit.
 
-Two consequences of an lsig sender:
+Two consequences of an lsig verifier:
 
 - The program only approves the three apply methods above plus the pool's
   zero-amount fee-coverage payment, which can only move the TEE's balance into
@@ -1028,7 +1028,7 @@ Two consequences of an lsig sender:
   because the enclave signs proof statements and neither a stage call nor an
   epoch seal is one of them. Sealing still happens automatically when the tree
   fills; an operator that needs to seal a partial epoch has to be allowlisted as
-  a TEE sender in its own right.
+  a TEE verifier in its own right.
 - The enclave also produces an ML-DSA-65 signature over the same digest. The
   logic sig will verify that half too once the AVM can, which lengthens the
   attestation prefix (`TEE_SIGNATURE_SIZE` / `TEE_DIGEST_SIZE` in
@@ -1072,22 +1072,22 @@ The main suites are:
   before signing, and UltraHonk, which the stage group's verifier transaction
   proves on chain - and asks the enclave for its signature with `0x03`. The
   returned message must equal the encoding rebuilt in TypeScript, the statement
-  is staged, and the signature is then spent through the `TeeSender` logic sig
+  is staged, and the signature is then spent through the `TeeVerifier` logic sig
   in a real apply call. It also checks that the same signature presented with
   another staged statement is rejected on chain. It needs `cargo`, `nargo` and
   `provekit-cli`
   (`e2e/src/bin/provekit-artifacts.rs` produces the ProveKit artifacts) and is
   skipped when they are missing.
-- `test/privacy_pool.tee_sender.e2e.test.ts` bootstraps with the `TeeSender`
-  logic sig as the TEE sender, stages statements from an ordinary funded relayer,
+- `test/privacy_pool.tee_verifier.e2e.test.ts` bootstraps with the `TeeVerifier`
+  logic sig as the TEE verifier, stages statements from an ordinary funded relayer,
   and runs deposit, spend and withdrawal through the logic sig. The enclave's key
-  is emulated locally (`signTeeAttestation` in `src/tee-sender.ts`); the logic
+  is emulated locally (`signTeeAttestation` in `src/tee-verifier.ts`); the logic
   sig itself is assembled by algod and executed by the network. It also checks
   that forged attestations, an unpinned signing key, an attestation for another
   circuit, public inputs the enclave never signed, un-attestable methods and
   payments anywhere but the pool are all rejected. It also runs a 2-of-3 board
   that proves a first attestation does not move the tree, rejects a duplicate
-  sender, and commits only when a second distinct sender attests.
+  verifier, and commits only when a second distinct verifier attests.
 - `test/tee_attestation.test.ts` pins the attestation encoding against `sgx-app`'s
   `encode_message` and the ARC-4 selectors the logic sig maps to verifier-key
   digests, so a change on either side of the interface shows up as a failure.
@@ -1104,12 +1104,12 @@ Then run the suites:
 cd algorand
 pnpm install
 pnpm test:e2e     # contract logic, no proving
-pnpm test:tee     # the TEE sender logic sig
+pnpm test:tee     # the TEE verifier logic sig
 pnpm test:proofs  # proof-backed deposit -> spend -> withdrawal, incl. the enclave
 pnpm test:all     # all three
 ```
 
-The suites compile the contract, compile the `TeeSender` logic sig and
+The suites compile the contract, compile the `TeeVerifier` logic sig and
 regenerate the typed ARC-56 client before running, so no separate build step is
 required. The generated
 `generated/PrivacyPoolClient.ts` client is built with the
@@ -1128,7 +1128,7 @@ To only produce the ARC-56 artifact:
 pnpm build:contract
 ```
 
-To only compile the `TeeSender` logic sig and embed its TEAL:
+To only compile the `TeeVerifier` logic sig and embed its TEAL:
 
 ```sh
 pnpm build:tee

@@ -199,7 +199,7 @@ export class SgxApp {
 
   private constructor(
     readonly listenPort: number,
-    /** The enclave's Ed25519 public key: the key the `TeeSender` logic sig pins */
+    /** The enclave's Ed25519 public key: the key the `TeeVerifier` logic sig pins */
     readonly ed25519PublicKey: Uint8Array,
     /** The enclave's ML-DSA-65 public key, for relying parties that check both halves */
     readonly mldsaPublicKey: Uint8Array,

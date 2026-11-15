@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { SIGNAL_COUNTS, pendingBoxMbr } from "../src/tee-sender";
+import { SIGNAL_COUNTS, pendingBoxMbr } from "../src/tee-verifier";
 import {
   bootstrap,
   currentEpoch,
@@ -13,7 +13,7 @@ import {
   ownerChainAddressField,
   requireLocalnet,
   sealEpoch,
-  senderKeys,
+  teeVerifierKeys,
   signerPayment,
   spend,
   stageStatement,
@@ -109,7 +109,7 @@ describe("PrivacyPool e2e", () => {
     const secondSender = await localnet.generateAccount({ fund: 0n });
     await bootstrap(appClient, creator, [sender, secondSender]);
 
-    expect(await senderKeys(appClient)).toEqual(
+    expect(await teeVerifierKeys(appClient)).toEqual(
       expect.arrayContaining([
         sender.address.toString(),
         secondSender.address.toString(),
@@ -344,7 +344,7 @@ describe("PrivacyPool e2e", () => {
     expect(storedNullifiers).toEqual(expect.arrayContaining([602n]));
   });
 
-  it("rejects spends from an account other than the authorized sender", async () => {
+  it("rejects spends from an account other than the authorized verifier", async () => {
     const { appClient, creator, sender } = await deployApp();
     await bootstrap(appClient, creator, [sender]);
 
@@ -356,7 +356,7 @@ describe("PrivacyPool e2e", () => {
         nullifiers: [41n, 42n],
         utxoLeaves: [43n, 44n],
       }),
-    ).rejects.toThrow(/txn must be sent from authorized sender/);
+    ).rejects.toThrow(/txn must be sent from authorized verifier/);
   });
 
   it("spends notes bound to the signing account", async () => {
@@ -476,7 +476,7 @@ describe("PrivacyPool e2e", () => {
     ).rejects.toThrow(/Coverage does not cover network fee/);
   });
 
-  it("appends a deposit note and only accepts deposits from the authorized sender", async () => {
+  it("appends a deposit note and only accepts deposits from the authorized verifier", async () => {
     const { appClient, creator, sender } = await deployApp();
     await bootstrap(appClient, creator, [sender]);
 
@@ -490,7 +490,7 @@ describe("PrivacyPool e2e", () => {
     expect(await lastRoot(appClient)).not.toBe(beforeRoot);
 
     // Staging is permissionless, but applying is not: the pool only accepts the
-    // configured TEE sender, which is what makes the attestation meaningful.
+    // configured TEE verifier, which is what makes the attestation meaningful.
     const other = await localnet.generateAccount({ fund: 1_000_000n });
     const publicInputs = depositNote({ utxoLeaf: 62n, depositAmount: 100n });
     await stageStatement(appClient, "deposit", await getProoflessRelayer(), publicInputs);
@@ -507,7 +507,7 @@ describe("PrivacyPool e2e", () => {
           },
         },
       }),
-    ).rejects.toThrow(/txn must be sent from authorized sender/);
+    ).rejects.toThrow(/txn must be sent from authorized verifier/);
   });
 
   it("rejects staging the same statement twice", async () => {

@@ -28,11 +28,11 @@ import { TestPrivacyPoolClient } from '../generated/TestPrivacyPoolClient'
 import {
   encodeTeeAttestationMessage,
   POOL_TEE_METHODS,
-  TeeSender,
+  TeeVerifier,
   teeAttestationDigest,
   teeAttestationNote,
   type PoolCircuit,
-} from '../src/tee-sender'
+} from '../src/tee-verifier'
 import {
   applyAccessList,
   bootstrap,
@@ -46,7 +46,7 @@ import {
   signerPayment,
   teeAttestation,
   TEST_VERIFIER_KEY_DIGEST,
-  verifierKeys,
+  zkVerifierKeys,
   type Account,
 } from './helpers'
 import {
@@ -271,7 +271,7 @@ beforeAll(async () => {
   appAddress = deployed.appAddress
   tee = deployed.sender
 
-  // The authorized TEE sender submits the app calls, so it needs ALGO for its fees
+  // The authorized TEE verifier submits the app calls, so it needs ALGO for its fees
   await localnet
     .composer()
     .addPayment({
@@ -364,7 +364,7 @@ beforeAll(async () => {
 
 describe('proof-backed pool flows', () => {
   it('bootstraps one verifier key per circuit', async () => {
-    expect(await verifierKeys(appClient)).toEqual(
+    expect(await zkVerifierKeys(appClient)).toEqual(
       expect.arrayContaining([depositVerifier, spendVerifier, withdrawVerifier]),
     )
   })
@@ -649,7 +649,7 @@ function depositProverToml(inputs: DepositInputs): string {
  * which is what the enclave verifies before it signs, and with UltraHonk, which
  * is what the pool's verifier transaction proves on chain - and both proofs must
  * commit to the same public inputs. The enclave's signature is then carried by
- * the `TeeSender` logic sig, which pins the enclave's Ed25519 key, and the pool,
+ * the `TeeVerifier` logic sig, which pins the enclave's Ed25519 key, and the pool,
  * which pins `sha256(verifier.pkv)` per method.
  *
  * This needs `cargo`, `nargo` and `provekit-cli`, so it is skipped when they are
@@ -659,7 +659,7 @@ describe.skipIf(!sgxToolchainAvailable())('TEE attestation over the sgx-app sock
   const ATTESTED_DEPOSIT = 7_000_000n
 
   let enclave: SgxApp
-  let tee: TeeSender
+  let tee: TeeVerifier
   let attestedApp: TestPrivacyPoolClient
   let attestedAppAddress: algosdk.Address
   let attestedCreator: Account
@@ -736,7 +736,7 @@ describe.skipIf(!sgxToolchainAvailable())('TEE attestation over the sgx-app sock
     attestedAppAddress = deployed.appAddress
     attestedCreator = deployed.creator
 
-    tee = await TeeSender.compile(localnet.algod, {
+    tee = await TeeVerifier.compile(localnet.algod, {
       ed25519PublicKey: enclave.ed25519PublicKey,
       methods: [{ signature: POOL_TEE_METHODS.deposit, verifierKeyDigest }],
       poolAppId: attestedApp.appId,

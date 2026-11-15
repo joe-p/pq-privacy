@@ -10,10 +10,10 @@ import {
   makeLogicSigAccountTransactionSigner,
   ProgramSourceMap,
 } from 'algosdk'
-import { TEE_SENDER_TEAL } from '../generated/TeeSenderTeal'
+import { TEE_VERIFIER_TEAL } from '../generated/TeeVerifierTeal'
 
 /**
- * The pool's TEE sender, as a logic signature.
+ * The pool's TEE verifier, as a logic signature.
  *
  * `sgx-app` verifies a ProveKit proof inside the enclave and signs the SHA-512/256
  * digest of the public statement it proves with the enclave's Ed25519 key:
@@ -33,16 +33,17 @@ import { TEE_SENDER_TEAL } from '../generated/TeeSenderTeal'
  * note = [64 byte signature][32 byte digest]
  * ```
  *
- * The `TeeSender` logic sig (see `contracts/tee_sender.algo.ts`) checks the
+ * The `TeeVerifier` logic sig (see `contracts/tee_verifier.algo.ts`) checks the
  * signature over the digest - it never sees the public inputs - so its address
- * can be handed to `PrivacyPool.bootstrap` as one of the authorized TEE senders.
+ * can be handed to `PrivacyPool.bootstrap` as one of the authorized TEE verifiers.
  * `PrivacyPool` then rebuilds the message from the staged public inputs in the
  * pending box keyed by that digest, hashes it under its own pinned
  * verifier-key digest, and refuses the call unless it matches the note.
  *
- * A pool is bootstrapped with M TEE senders and an N-of-M threshold. Each TEE
- * sender submits its own apply call; the pool records one bitmap bit per sender
- * in the pending box and commits only on the call that reaches the threshold.
+ * A pool is bootstrapped with M TEE verifiers and an N-of-M threshold. Each TEE
+ * verifier submits its own apply call; the pool records one bitmap bit per
+ * verifier in the pending box and commits only on the call that reaches the
+ * threshold.
  */
 
 /** The domain tag the enclave prefixes to every statement it signs (`sgx-app/src/provekit.rs::MESSAGE_DOMAIN`) */
@@ -111,17 +112,17 @@ const PENDING_BOX_REMAINING_SIZE = 8
  *
  * A pending box is named `"p" || digest` and holds
  * `[1 byte action][32 byte stager][8 byte remaining][bitmap][public inputs]`.
- * The bitmap has one bit per bootstrapped TEE sender, so its size is
- * `ceil(teeSenderCount / 8)` bytes. Its stager pays this amount with the stage
+ * The bitmap has one bit per bootstrapped TEE verifier, so its size is
+ * `ceil(teeVerifierCount / 8)` bytes. Its stager pays this amount with the stage
  * call and receives it back when the threshold is reached and the box is
  * deleted.
  */
-export function pendingBoxMbr(signalCount: number, teeSenderCount = 1): bigint {
-  if (!Number.isSafeInteger(teeSenderCount) || teeSenderCount < 1) {
-    throw new RangeError(`tee sender count must be a positive integer, got ${teeSenderCount}`)
+export function pendingBoxMbr(signalCount: number, teeVerifierCount = 1): bigint {
+  if (!Number.isSafeInteger(teeVerifierCount) || teeVerifierCount < 1) {
+    throw new RangeError(`tee verifier count must be a positive integer, got ${teeVerifierCount}`)
   }
   const nameLength = PENDING_BOX_PREFIX_SIZE + PENDING_BOX_DIGEST_SIZE
-  const bitmapSize = Math.ceil(teeSenderCount / 8)
+  const bitmapSize = Math.ceil(teeVerifierCount / 8)
   const valueLength =
     PENDING_BOX_ACTION_SIZE +
     PENDING_BOX_STAGER_SIZE +
@@ -191,7 +192,7 @@ export function teeAttestationNote(options: { signature: Uint8Array; digest: Uin
  * logic sig still compiles in only the apply selectors, because the TEE never
  * submits a stage call.
  */
-export function poolAllowedMethods(methods: TeeSenderMethod[]): Uint8Array {
+export function poolAllowedMethods(methods: TeeVerifierMethod[]): Uint8Array {
   const entries: Array<{ selector: Uint8Array; verifierKeyDigest: Uint8Array }> = []
 
   for (const method of methods) {
@@ -275,14 +276,14 @@ export function signTeeAttestation(options: {
 }
 
 /** A group-2 pool method the enclave may authorize */
-export type TeeSenderMethod = {
+export type TeeVerifierMethod = {
   /** The method's ARC-4 signature, such as `spend(txn,uint64[])void` */
   signature: string
   /** `sha256` of the ProveKit verifier key of the circuit the method expects */
   verifierKeyDigest: Uint8Array
 }
 
-export type CompileTeeSenderOptions = {
+export type CompileTeeVerifierOptions = {
   /** The enclave's Ed25519 public key */
   ed25519PublicKey: Uint8Array
   /**
@@ -291,7 +292,7 @@ export type CompileTeeSenderOptions = {
    * stage selectors - go into the pool's `ALLOWED_METHODS` template variable (see
    * `poolAllowedMethods`).
    */
-  methods: TeeSenderMethod[]
+  methods: TeeVerifierMethod[]
   /** The `PrivacyPool` application id */
   poolAppId: bigint | number
   /** TEAL sources to assemble, overriding the program bundled with this package */
@@ -321,14 +322,14 @@ function uintLiteral(value: bigint | number): string {
 }
 
 /**
- * The `TeeSender` logic sig for one enclave key and one pool.
+ * The `TeeVerifier` logic sig for one enclave key and one pool.
  *
  * The allowed method selectors are pinned at compile time, so a new method needs
- * a newly compiled logic sig, and therefore a new TEE sender address. The pool is
+ * a newly compiled logic sig, and therefore a new TEE verifier address. The pool is
  * compiled against the matching verifier-key digests, so a new circuit (or a
  * rebuilt verifier key) also needs a newly deployed pool.
  */
-export class TeeSender {
+export class TeeVerifier {
   private constructor(
     /** The assembled program */
     readonly program: Uint8Array,
@@ -341,23 +342,23 @@ export class TeeSender {
   /**
    * Assemble the logic sig through algod
    *
-   * The TEAL compiled from `contracts/tee_sender.algo.ts` is bundled with this
+   * The TEAL compiled from `contracts/tee_verifier.algo.ts` is bundled with this
    * package. Pass `teal` to assemble another program instead, such as a freshly
    * built one during development.
    */
-  static async compile(algod: Algodv2, options: CompileTeeSenderOptions): Promise<TeeSender> {
+  static async compile(algod: Algodv2, options: CompileTeeVerifierOptions): Promise<TeeVerifier> {
     const allowedMethods = new Uint8Array(options.methods.length * 4)
     options.methods.forEach((method, index) => {
       allowedMethods.set(ABIMethod.fromSignature(method.signature).getSelector(), index * 4)
     })
 
-    let teal = options.teal ?? TEE_SENDER_TEAL
+    let teal = options.teal ?? TEE_VERIFIER_TEAL
     teal = substituteTemplateVariable(teal, 'ED25519_PUBKEY', byteLiteral(options.ed25519PublicKey))
     teal = substituteTemplateVariable(teal, 'ALLOWED_METHODS', byteLiteral(allowedMethods))
     teal = substituteTemplateVariable(teal, 'POOL_APP_ID', uintLiteral(options.poolAppId))
 
     const response = await algod.compile(teal).sourcemap(true).do()
-    return new TeeSender(
+    return new TeeVerifier(
       base64ToBytes(response.result),
       options.ed25519PublicKey,
       teal.split('\n'),
@@ -365,12 +366,12 @@ export class TeeSender {
     )
   }
 
-  /** The logic sig account, which is the pool's `teeSender` */
+  /** The logic sig account, which is the pool's `teeVerifier` */
   get account(): LogicSigAccount {
     return new LogicSigAccount(this.program)
   }
 
-  /** The TEE sender address to bootstrap the pool with */
+  /** The TEE verifier address to bootstrap the pool with */
   get address(): Address {
     return this.account.address()
   }

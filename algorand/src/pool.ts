@@ -1,5 +1,5 @@
 import algosdk from 'algosdk'
-import { FIELD_ELEMENT_SIZE, encodeTeeAttestationMessage, teeAttestationDigest } from './tee-sender'
+import { FIELD_ELEMENT_SIZE, encodeTeeAttestationMessage, teeAttestationDigest } from './tee-verifier'
 
 /** The pool circuit names an access list can be built for */
 export type ApplyCircuit = 'spend' | 'withdraw'
@@ -22,7 +22,7 @@ function boxReference(appId: bigint, name: Uint8Array): algosdk.ResourceReferenc
 /**
  * The AVM access list for a pool `spend` or `withdraw` apply call.
  *
- * Those apply calls touch the authorized-sender box, the pending box, two
+ * Those apply calls touch the authorized-verifier box, the pending box, two
  * nullifier boxes and the tree's three boxes, plus the stager and recipient
  * accounts. A sealed epoch adds an epoch box. That exceeds the legacy limit of
  * eight accounts, apps, assets and boxes per app call, so the call uses the AVM
@@ -42,8 +42,8 @@ export function poolApplyAccessList(params: {
   circuit: ApplyCircuit
   /** The staged statement's public inputs */
   publicInputs: Uint8Array
-  /** The TEE sender submitting the apply call */
-  teeSender: { address: algosdk.Address }
+  /** The TEE verifier submitting the apply call */
+  teeVerifier: { address: algosdk.Address }
   /** The account that staged the statement and receives the MBR refund */
   stager: { address: algosdk.Address }
   /** `sha256` of the ProveKit verifier key pinned to this circuit */
@@ -61,7 +61,7 @@ export function poolApplyAccessList(params: {
     appId,
     circuit,
     publicInputs,
-    teeSender,
+    teeVerifier,
     stager,
     verifierKeyDigest,
     recipient,
@@ -78,8 +78,8 @@ export function poolApplyAccessList(params: {
   const poolAppId = BigInt(appId)
   const resources: algosdk.ResourceReference[] = []
 
-  // `assertTeeSender` reads the authorized-sender box for the apply caller.
-  resources.push(boxReference(poolAppId, new Uint8Array([0x73, ...teeSender.address.publicKey])))
+  // `assertTeeVerifier` reads the authorized-verifier box for the apply caller.
+  resources.push(boxReference(poolAppId, new Uint8Array([0x74, ...teeVerifier.address.publicKey])))
   // The pending statement the apply call consumes.
   resources.push(boxReference(poolAppId, new Uint8Array([0x70, ...digest])))
 

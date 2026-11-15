@@ -13,8 +13,8 @@ import {
   poolAllowedMethods,
   signTeeAttestation,
   type PoolCircuit,
-  type TeeSenderMethod,
-} from '../src/tee-sender'
+  type TeeVerifierMethod,
+} from '../src/tee-verifier'
 import { poolApplyAccessList } from '../src/pool'
 import { PrivacyPoolClient } from '../generated/PrivacyPoolClient'
 import { TestPrivacyPoolClient } from '../generated/TestPrivacyPoolClient'
@@ -39,10 +39,10 @@ export type AccountLike = { address: algosdk.Address }
  * The enclave key the suites sign TEE attestations with, standing in for the
  * key `sgx-app` derives from its sealed seed.
  *
- * The proof-less suites use a plain account as the TEE sender, so the account's
+ * The proof-less suites use a plain account as the TEE verifier, so the account's
  * own transaction signature is what authorizes their calls and nothing checks
- * these attestation bytes. `privacy_pool.tee_sender.e2e.test.ts` compiles the
- * `TeeSender` logic sig with this key and verifies them for real.
+ * these attestation bytes. `privacy_pool.tee_verifier.e2e.test.ts` compiles the
+ * `TeeVerifier` logic sig with this key and verifies them for real.
  */
 export const enclave = algosdk.generateAccount()
 
@@ -54,7 +54,7 @@ export const TEST_VERIFIER_KEY_DIGEST = new Uint8Array(32).fill(0x5a)
  * stand-in verifier-key digest, which is what `teeAttestation` signs with by
  * default.
  */
-export const TEST_TEE_METHODS: TeeSenderMethod[] = [
+export const TEST_TEE_METHODS: TeeVerifierMethod[] = [
   { signature: POOL_TEE_METHODS.deposit, verifierKeyDigest: TEST_VERIFIER_KEY_DIGEST },
   { signature: POOL_TEE_METHODS.spend, verifierKeyDigest: TEST_VERIFIER_KEY_DIGEST },
   { signature: POOL_TEE_METHODS.withdraw, verifierKeyDigest: TEST_VERIFIER_KEY_DIGEST },
@@ -77,7 +77,7 @@ export function teeAttestation(
 
 export type DeployedApp = {
   creator: Account
-  /** The authorized TEE sender; it starts with no ALGO and relies on fee coverage */
+  /** The authorized TEE verifier; it starts with no ALGO and relies on fee coverage */
   sender: Account
   /** A plain account allowed as a verifier, used by the proof-less tests */
   verifier: Account
@@ -132,7 +132,7 @@ let prooflessRelayer: Account | undefined
  * The funded account the proof-less suites use to stage statements.
  *
  * Staging is permissionless, and its MBR payment has to be a real transfer, so a
- * stage group needs a funded sender even when the TEE sender itself has no ALGO.
+ * stage group needs a funded sender even when the TEE verifier itself has no ALGO.
  * Successful applies refund the MBR here, so one account serves every test; the
  * balance is only spent by stages whose apply is expected to fail.
  */
@@ -148,14 +148,14 @@ export type DeployAppOptions = {
    * The methods the pool will accept an enclave attestation for, each with the
    * verifier-key digest it is pinned to. Defaults to `TEST_TEE_METHODS`.
    */
-  methods?: TeeSenderMethod[]
+  methods?: TeeVerifierMethod[]
 }
 
 export async function deployApp(options: DeployAppOptions = {}): Promise<DeployedApp> {
   const funding = options.funding ?? 5_000_000n
   const methods = options.methods ?? TEST_TEE_METHODS
   const creator = await localnet.generateAccount({ fund: 10_000_000n })
-  // The authorized sender starts with no ALGO. Calls that spend pool funds use
+  // The authorized verifier starts with no ALGO. Calls that spend pool funds use
   // the app's fee-coverage path, so the sender never needs its own balance.
   const sender = await localnet.generateAccount({ fund: 0n })
   const verifier = await getProoflessVerifier()
@@ -185,7 +185,7 @@ export async function deployApp(options: DeployAppOptions = {}): Promise<Deploye
 export async function bootstrap(
   appClient: PrivacyPoolClient,
   creator: Account,
-  teeSenders: AccountLike[],
+  teeVerifiers: AccountLike[],
   zkVerifiers?: AccountLike[],
   /** Distinct TEE attestations an apply statement needs; defaults to 1 */
   teeThreshold: number | bigint = 1,
@@ -194,19 +194,19 @@ export async function bootstrap(
   await appClient.call.bootstrap({
     sender: creator,
     args: {
-      teeSenders: teeSenders.map((teeSender) => teeSender.address.toString()),
+      teeVerifiers: teeVerifiers.map((teeVerifier) => teeVerifier.address.toString()),
       zkVerifiers: verifiers.map((verifier) => verifier.address.toString()),
       teeThreshold: BigInt(teeThreshold),
     },
   })
 }
 
-export async function senderKeys(appClient: PrivacyPoolClient): Promise<string[]> {
+export async function teeVerifierKeys(appClient: PrivacyPoolClient): Promise<string[]> {
   const boxes = await appClient.state.box()
-  return boxes.maps.teeSenders.map((entry) => entry.key)
+  return boxes.maps.teeVerifiers.map((entry) => entry.key)
 }
 
-export async function verifierKeys(appClient: PrivacyPoolClient): Promise<string[]> {
+export async function zkVerifierKeys(appClient: PrivacyPoolClient): Promise<string[]> {
   const boxes = await appClient.state.box()
   return boxes.maps.zkVerifiers.map((entry) => entry.key)
 }
@@ -290,7 +290,7 @@ export function applyAccessList(params: {
   appClient: PrivacyPoolClient
   circuit: 'spend' | 'withdraw'
   publicInputs: Uint8Array
-  /** The TEE sender submitting the apply call */
+  /** The TEE verifier submitting the apply call */
   sender: AccountLike
   stager: Account
   verifierKeyDigest?: Uint8Array
@@ -302,7 +302,7 @@ export function applyAccessList(params: {
     appId: params.appClient.appId,
     circuit: params.circuit,
     publicInputs: params.publicInputs,
-    teeSender: params.sender,
+    teeVerifier: params.sender,
     stager: params.stager,
     verifierKeyDigest: params.verifierKeyDigest ?? TEST_VERIFIER_KEY_DIGEST,
     recipient: params.recipient,
@@ -318,9 +318,9 @@ export async function pendingMbrPayment(
   appClient: PrivacyPoolClient,
   circuit: PoolCircuit,
 ): Promise<algosdk.TransactionWithSigner> {
-  const teeSenderCount = (await appClient.state.global()).keys.teeSenderCount ?? 1n
+  const teeVerifierCount = (await appClient.state.global()).keys.teeVerifierCount ?? 1n
   return signerPayment(stager, appClient.appAddress, {
-    amount: pendingBoxMbr(SIGNAL_COUNTS[circuit], Number(teeSenderCount)),
+    amount: pendingBoxMbr(SIGNAL_COUNTS[circuit], Number(teeVerifierCount)),
   })
 }
 

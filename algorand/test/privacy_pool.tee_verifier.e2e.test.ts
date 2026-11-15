@@ -1,6 +1,6 @@
 import algosdk from 'algosdk'
 import { beforeAll, describe, expect, it } from 'vitest'
-import { POOL_TEE_METHODS, signTeeAttestation, TeeSender } from '../src/tee-sender'
+import { POOL_TEE_METHODS, signTeeAttestation, TeeVerifier } from '../src/tee-verifier'
 import type { TestPrivacyPoolClient } from '../generated/TestPrivacyPoolClient'
 import {
   applyAccessList,
@@ -16,7 +16,7 @@ import {
   localnet,
   ownerChainAddressField,
   requireLocalnet,
-  senderKeys,
+  teeVerifierKeys,
   signerPayment,
   spendNote,
   stageStatement,
@@ -25,7 +25,7 @@ import {
 } from './helpers'
 
 /**
- * The `TeeSender` logic sig as the pool's TEE sender.
+ * The `TeeVerifier` logic sig as the pool's TEE verifier.
  *
  * The enclave key is emulated: `enclave` stands in for the key `sgx-app` derives
  * from its sealed seed, and its signatures are produced here instead of inside
@@ -42,7 +42,7 @@ const WITHDRAW_KEY_DIGEST = new Uint8Array(32).fill(0x77)
 const DEPOSIT_AMOUNT = 5_000_000n
 const WITHDRAWN = 1_000_000n
 
-let tee: TeeSender
+let tee: TeeVerifier
 let appClient: TestPrivacyPoolClient
 let appAddress: algosdk.Address
 let creator: Account
@@ -104,7 +104,7 @@ beforeAll(async () => {
   feePayer = await localnet.generateAccount({ fund: 10_000_000n })
   user = await localnet.generateAccount({ fund: 100_000_000n })
 
-  tee = await TeeSender.compile(localnet.algod, {
+  tee = await TeeVerifier.compile(localnet.algod, {
     ed25519PublicKey: enclave.addr.publicKey,
     methods,
     poolAppId: appClient.appId,
@@ -113,9 +113,9 @@ beforeAll(async () => {
   await bootstrap(appClient, creator, [tee])
 })
 
-describe('TeeSender logic sig', () => {
-  it('is the bootstrapped TEE sender', async () => {
-    expect(await senderKeys(appClient)).toContain(tee.address.toString())
+describe('TeeVerifier logic sig', () => {
+  it('is the bootstrapped TEE verifier', async () => {
+    expect(await teeVerifierKeys(appClient)).toContain(tee.address.toString())
     // The pool requires a TEE attestation note on every call it reads public inputs from
     expect(tee.program.length).toBeGreaterThan(0)
   })
@@ -414,12 +414,12 @@ describe('TEE threshold', () => {
   let thresholdFeePayer: Account
   let thresholdVerifier: Account
   let thresholdEnclaves: Account[]
-  let thresholdTees: TeeSender[]
+  let thresholdTees: TeeVerifier[]
   let impostorEnclave: Account
-  let impostor: TeeSender
+  let impostor: TeeVerifier
 
   function depositAttest(
-    tee: TeeSender,
+    tee: TeeVerifier,
     enclaveKey: Account,
     publicInputs: Uint8Array,
     amount: bigint,
@@ -469,7 +469,7 @@ describe('TEE threshold', () => {
 
     thresholdTees = await Promise.all(
       thresholdEnclaves.map((key) =>
-        TeeSender.compile(localnet.algod, {
+        TeeVerifier.compile(localnet.algod, {
           ed25519PublicKey: key.addr.publicKey,
           methods,
           poolAppId: thresholdApp.appId,
@@ -478,7 +478,7 @@ describe('TEE threshold', () => {
     )
 
     impostorEnclave = algosdk.generateAccount()
-    impostor = await TeeSender.compile(localnet.algod, {
+    impostor = await TeeVerifier.compile(localnet.algod, {
       ed25519PublicKey: impostorEnclave.addr.publicKey,
       methods,
       poolAppId: thresholdApp.appId,
@@ -488,7 +488,7 @@ describe('TEE threshold', () => {
     await bootstrap(thresholdApp, thresholdCreator, thresholdTees, [thresholdVerifier], 2)
   })
 
-  it('commits only when a second distinct TEE sender attests', async () => {
+  it('commits only when a second distinct TEE verifier attests', async () => {
     const publicInputs = depositNote({
       utxoLeaf: 2_101n,
       depositAmount: THRESHOLD_DEPOSIT,
@@ -516,7 +516,7 @@ describe('TEE threshold', () => {
     // The same sender cannot satisfy the quorum by replaying its attestation.
     await expect(
       depositAttest(thresholdTees[0]!, thresholdEnclaves[0]!, publicInputs, 0n),
-    ).rejects.toThrow(/tee sender has already attested/)
+    ).rejects.toThrow(/tee verifier has already attested/)
 
     // A different sender reaches the threshold and commits in the same call.
     await depositAttest(
@@ -532,7 +532,7 @@ describe('TEE threshold', () => {
     )
   })
 
-  it('rejects a TEE sender that was not bootstrapped', async () => {
+  it('rejects a TEE verifier that was not bootstrapped', async () => {
     const publicInputs = depositNote({
       utxoLeaf: 2_102n,
       depositAmount: THRESHOLD_DEPOSIT,
@@ -547,7 +547,7 @@ describe('TEE threshold', () => {
 
     await expect(
       depositAttest(impostor, impostorEnclave, publicInputs, 0n),
-    ).rejects.toThrow(/tee txn must be sent from authorized sender/)
+    ).rejects.toThrow(/tee txn must be sent from authorized verifier/)
   })
 
   it('rejects an invalid bootstrap threshold', async () => {
@@ -561,7 +561,7 @@ describe('TEE threshold', () => {
 
     await expect(
       bootstrap(deployed.appClient, deployed.creator, [thresholdTees[0]!], [thresholdVerifier], 2),
-    ).rejects.toThrow(/tee threshold exceeds tee sender count/)
+    ).rejects.toThrow(/tee threshold exceeds tee verifier count/)
 
     await expect(
       bootstrap(
@@ -571,6 +571,6 @@ describe('TEE threshold', () => {
         [thresholdVerifier],
         1,
       ),
-    ).rejects.toThrow(/duplicate tee sender/)
+    ).rejects.toThrow(/duplicate tee verifier/)
   })
 })

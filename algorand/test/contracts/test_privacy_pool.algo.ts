@@ -16,7 +16,7 @@ import { sealAndRotate } from "../../contracts/rotating_tree.algo";
 export class TestPrivacyPool extends PrivacyPool {
   /** Seal the current tree as an epoch and start a fresh tree. */
   sealEpoch() {
-    this.assertTeeSender();
+    this.assertTeeVerifier();
     sealAndRotate(utxoTree(), this.poolLiability.value);
   }
 }

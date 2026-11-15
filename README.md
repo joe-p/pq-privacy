@@ -30,17 +30,17 @@ In order to generate the proof, Bob's client needs to get the latest merkle tree
 
 #### Step Three: TEE Attests to ProveKit Verification
 
-Bob's client now sends his ProveKit proof to the TEE service. This does NOT require transmission of any private information. Each TEE returns a hybrid signature (currently Ed25519 + ML-DSA65) that attests to this verification. The pool is bootstrapped with an N-of-M TEE threshold, so a statement commits only after N distinct TEE senders attest to it.
+Bob's client now sends his ProveKit proof to the TEE service. This does NOT require transmission of any private information. Each TEE returns a hybrid signature (currently Ed25519 + ML-DSA65) that attests to this verification. The pool is bootstrapped with an N-of-M TEE threshold, so a statement commits only after N distinct TEE verifiers attest to it.
 
 #### Step Four: Call Algorand Contracts
 
 Now with the local ultrahonk proof and TEE attestations of the ProveKit verification, Bob's client can call the contracts in two phases. There are three contracts involved:
 
 - Ultrahonk verifier lsig: Verifies the ultrahonk proof in the first group.
-- Pool app: In the first group it stages the proof's public inputs under the attestation digest; in the second phase each TEE sender's call records one attestation, and the call that reaches the bootstrap threshold consumes that pending statement, matches it to the TEE-attested digest, ensures the utxos haven't already been spent, adds new UTXOs to the tree and updates the root.
+- Pool app: In the first group it stages the proof's public inputs under the attestation digest; in the second phase each TEE verifier's call records one attestation, and the call that reaches the bootstrap threshold consumes that pending statement, matches it to the TEE-attested digest, ensures the utxos haven't already been spent, adds new UTXOs to the tree and updates the root.
 - TEE signature verifies lsig: In the second phase, each logic sig verifies its enclave's signature over the attestation digest.
 
-The first group is permissionless: anyone can submit the proof and pay the pending-box MBR. The second phase is authorized by N distinct bootstrapped TEE senders; the committing call refunds that MBR when it applies the statement. This keeps proof verification, TEE attestation and tree updates independent without changing the public inputs or the circuits.
+The first group is permissionless: anyone can submit the proof and pay the pending-box MBR. The second phase is authorized by N distinct bootstrapped TEE verifiers; the committing call refunds that MBR when it applies the statement. This keeps proof verification, TEE attestation and tree updates independent without changing the public inputs or the circuits.
 
 ### Sequence Diagram
 
@@ -51,7 +51,7 @@ sequenceDiagram
     participant Client as Bob's Local Device
     participant Contracts@{ "type" : "collections" }
     participant TEEs@{ "type" : "collections" } as N-of-M TEE quorum
-    Note over TEEs: Each generates a PQ ML-DSA65 + Ed25519 keypair<br>M senders and threshold N are fixed at bootstrap
+    Note over TEEs: Each generates a PQ ML-DSA65 + Ed25519 keypair<br>M verifiers and threshold N are fixed at bootstrap
     Alice->Bob: Established communication channel<br>Can be on-chain messages<br>Ideally off-chain (signal, matrix, etc.)
     loop chain follower
         Client-->Contracts: Construct utxo merkle tree

@@ -11,7 +11,7 @@ import {
   teeAttestationDigest,
   teeAttestationNote,
   FIELD_ELEMENT_SIZE,
-} from '../src/tee-sender'
+} from '../src/tee-verifier'
 
 /**
  * The attestation encoding is the interface between `sgx-app` and the Algorand

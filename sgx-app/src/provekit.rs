@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(
             to_hex(&digest),
             "83ca86512931d34a921ee0639a8ba491adccd1fba3236085e9d5a520e5086827",
-            "digest vector changed: sgx-app and the TeeSender logic sig disagree"
+            "digest vector changed: sgx-app and the TeeVerifier logic sig disagree"
         );
         assert_ne!(digest, attestation_digest(b""));
     }

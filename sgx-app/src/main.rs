@@ -775,7 +775,7 @@ mod tests {
         );
 
         // Both signature halves cover the SHA-512/256 digest of the returned
-        // message, which is what the TeeSender logic sig recomputes on chain.
+        // message, which is what the TeeVerifier logic sig recomputes on chain.
         let digest = attestation_digest(message);
         let enc_vk = EncodedVk::<MlDsa65>::try_from(expected.mldsa.as_slice()).unwrap();
         let remote_vk = VerifyingKey::<MlDsa65>::decode(&enc_vk);

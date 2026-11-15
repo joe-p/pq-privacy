@@ -86,8 +86,8 @@ const PENDING_BOX_PREFIX = "p";
  * statement commits.
  *
  * `remaining` starts at the bootstrap TEE threshold and is decremented by each
- * distinct TEE sender. `bitmap` has one bit per bootstrapped TEE sender, so the
- * same sender cannot attest twice; only the call that decrements it to zero
+ * distinct TEE verifier. `bitmap` has one bit per bootstrapped TEE verifier, so
+ * the same verifier cannot attest twice; only the call that decrements it to zero
  * performs the tree or money changes.
  */
 const PENDING_STATEMENT_HEADER_SIZE: uint64 = 1 + 32 + 8;
@@ -95,7 +95,7 @@ const PENDING_STATEMENT_HEADER_SIZE: uint64 = 1 + 32 + 8;
 /** Offset of the remaining-attestation counter within a pending statement */
 const PENDING_REMAINING_OFFSET: uint64 = 1 + 32;
 
-/** Offset of the TEE-sender bitmap within a pending statement */
+/** Offset of the TEE-verifier bitmap within a pending statement */
 const PENDING_BITMAP_OFFSET: uint64 = PENDING_STATEMENT_HEADER_SIZE;
 
 /** The maximum size of an AVM box */
@@ -175,7 +175,7 @@ export class PrivacyPool extends Contract {
 
   // Proven statements waiting for their TEE threshold, keyed by the digest the
   // enclave signs. `stage*` creates one after the grouped UltraHonk verifier has
-  // checked the proof; each apply call records one TEE sender's attestation in
+  // checked the proof; each apply call records one TEE verifier's attestation in
   // it, and the call that reaches the threshold consumes the statement. The box
   // is funded by its stager and that MBR is refunded when it commits.
   pendingStatements = BoxMap<Uint256, bytes>({ keyPrefix: PENDING_BOX_PREFIX });
@@ -186,22 +186,22 @@ export class PrivacyPool extends Contract {
   poolLiability = GlobalState<uint64>({ key: "pl" });
 
   // The number of distinct TEE attestations a statement needs before it commits.
-  // Fixed at bootstrap, like the sender set, so replacing the quorum means
+  // Fixed at bootstrap, like the verifier set, so replacing the quorum means
   // deploying a new app.
   teeThreshold = GlobalState<uint64>({ key: "tt" });
 
-  // How many TEE senders were bootstrapped. A pending statement reserves one bit
-  // per sender so an attestation cannot be replayed by the same sender.
-  teeSenderCount = GlobalState<uint64>({ key: "tc" });
+  // How many TEE verifiers were bootstrapped. A pending statement reserves one
+  // bit per verifier so an attestation cannot be replayed by the same verifier.
+  teeVerifierCount = GlobalState<uint64>({ key: "tc" });
 
   // Accounts authorized to attest to a pending statement, fixed when the app is
   // bootstrapped. There is no way to add or remove one afterwards, so replacing a
-  // TEE means deploying a new app. The TEE sender is normally the `TeeSender`
+  // TEE means deploying a new app. The TEE verifier is normally the `TeeVerifier`
   // logic sig, whose program verifies the enclave's signature over the attested
   // digest; `attestPendingStatement` then matches that digest to the staged
-  // public inputs and records the sender's index. The stored value is the
-  // sender's bitmap index.
-  teeSenders = BoxMap<Account, uint64>({ keyPrefix: "s" });
+  // public inputs and records the verifier's index. The stored value is the
+  // verifier's bitmap index.
+  teeVerifiers = BoxMap<Account, uint64>({ keyPrefix: "t" });
 
   // The HonkVerifier logic sig addresses allowed to verify a proof in a stage
   // group. Each circuit has its own verifier key, and therefore its own logic
@@ -257,7 +257,7 @@ export class PrivacyPool extends Contract {
   }
 
   bootstrap(
-    teeSenders: Account[],
+    teeVerifiers: Account[],
     zkVerifiers: Account[],
     teeThreshold: uint64,
   ) {
@@ -265,37 +265,37 @@ export class PrivacyPool extends Contract {
       Txn.sender === Global.creatorAddress,
       "must be bootstrapped by creator",
     );
-    const senderCount: uint64 = teeSenders.length;
-    assert(senderCount > 0, "at least one tee sender is required");
+    const verifierCount: uint64 = teeVerifiers.length;
+    assert(verifierCount > 0, "at least one tee verifier is required");
     assert(zkVerifiers.length > 0, "at least one zk verifier is required");
     assert(teeThreshold > 0, "tee threshold must be positive");
     assert(
-      teeThreshold <= senderCount,
-      "tee threshold exceeds tee sender count",
+      teeThreshold <= verifierCount,
+      "tee threshold exceeds tee verifier count",
     );
 
-    // Every pending statement reserves one bitmap bit per bootstrapped sender.
+    // Every pending statement reserves one bitmap bit per bootstrapped verifier.
     // Fail here rather than when the first statement is staged if the largest
     // circuit's pending box could not exist.
-    const bitmapSize: uint64 = (senderCount + 7) / 8;
+    const bitmapSize: uint64 = (verifierCount + 7) / 8;
     assert(
       PENDING_STATEMENT_HEADER_SIZE +
         bitmapSize +
         WITHDRAW_SIGNALS * FIELD_ELEMENT_SIZE <=
         MAX_BOX_SIZE,
-      "tee sender bitmap does not fit in a pending box",
+      "tee verifier bitmap does not fit in a pending box",
     );
 
     // No notes exist yet, so nothing is reserved. Bootstrap the tree before the
-    // sender loop so a second bootstrap still fails with the tree's own message.
+    // verifier loop so a second bootstrap still fails with the tree's own message.
     bootstrapTree(utxoTree(), 0);
 
-    let senderIndex: uint64 = 0;
-    for (const teeSender of teeSenders) {
-      assert(!this.teeSenders(teeSender).exists, "duplicate tee sender");
-      this.teeSenders(teeSender).create();
-      this.teeSenders(teeSender).value = senderIndex;
-      senderIndex += 1;
+    let verifierIndex: uint64 = 0;
+    for (const teeVerifier of teeVerifiers) {
+      assert(!this.teeVerifiers(teeVerifier).exists, "duplicate tee verifier");
+      this.teeVerifiers(teeVerifier).create();
+      this.teeVerifiers(teeVerifier).value = verifierIndex;
+      verifierIndex += 1;
     }
 
     for (const zkVerifier of zkVerifiers) {
@@ -303,23 +303,23 @@ export class PrivacyPool extends Contract {
     }
 
     this.teeThreshold.value = teeThreshold;
-    this.teeSenderCount.value = senderCount;
+    this.teeVerifierCount.value = verifierCount;
     this.poolLiability.value = 0;
   }
 
-  /** The bootstrapped TEE sender's bitmap index, if it is authorized */
-  protected assertTeeSender(): uint64 {
-    const sender = this.teeSenders(Txn.sender);
+  /** The bootstrapped TEE verifier's bitmap index, if it is authorized */
+  protected assertTeeVerifier(): uint64 {
+    const verifier = this.teeVerifiers(Txn.sender);
     assert(
-      sender.exists,
-      "tee txn must be sent from authorized sender",
+      verifier.exists,
+      "tee txn must be sent from authorized verifier",
     );
-    return sender.value;
+    return verifier.value;
   }
 
-  /** The size in bytes of a pending statement's TEE-sender bitmap */
+  /** The size in bytes of a pending statement's TEE-verifier bitmap */
   private pendingBitmapSize(): uint64 {
-    return (this.teeSenderCount.value + 7) / 8;
+    return (this.teeVerifierCount.value + 7) / 8;
   }
 
   /**
@@ -420,15 +420,15 @@ export class PrivacyPool extends Contract {
   /**
    * Record one TEE attestation for the pending statement in this call's note.
    *
-   * The `TeeSender` logic sig has already verified the enclave's Ed25519 signature
+   * The `TeeVerifier` logic sig has already verified the enclave's Ed25519 signature
    * over the digest in the note. The pool's job is to prove that digest belongs to
    * the public inputs that were staged: it looks the box up by the note's digest,
    * checks the action, and rebuilds
    * `sha512_256(domain || sha256(verifier.pkv) || u32be count || public inputs)`
    * from the box value under the verifier-key digest pinned to this apply method.
    *
-   * The sender's bitmap bit is set and the remaining counter is decremented. The
-   * same sender cannot attest twice, so replaying one captured attestation does
+   * The verifier's bitmap bit is set and the remaining counter is decremented.
+   * The same verifier cannot attest twice, so replaying one captured attestation does
    * not advance the quorum. The call that reaches zero deletes the box and
    * refunds its measured MBR to the stager before the caller makes any tree or
    * money changes, so a failed commit reverts the box deletion along with
@@ -438,7 +438,7 @@ export class PrivacyPool extends Contract {
   private attestPendingStatement(
     action: uint64,
     signalCount: uint64,
-    senderIndex: uint64,
+    verifierIndex: uint64,
   ): bytes {
     ensureBudget(PENDING_STATEMENT_BUDGET);
     const attestation = Txn.note;
@@ -489,14 +489,14 @@ export class PrivacyPool extends Contract {
     );
 
     const bitmapByteOffset: uint64 =
-      PENDING_BITMAP_OFFSET + senderIndex / 8;
-    const bitIndex: uint64 = senderIndex % 8;
+      PENDING_BITMAP_OFFSET + verifierIndex / 8;
+    const bitIndex: uint64 = verifierIndex % 8;
     const mask: uint64 = 1 << bitIndex;
     const bitmapByte = pendingBox.extract(bitmapByteOffset, 1);
     const currentByte = op.getByte(bitmapByte, 0);
     assert(
       (currentByte & mask) === 0,
-      "tee sender has already attested",
+      "tee verifier has already attested",
     );
     pendingBox.replace(
       bitmapByteOffset,
@@ -675,7 +675,7 @@ export class PrivacyPool extends Contract {
   /**
    * Record a TEE attestation for a spend, committing it at the threshold.
    *
-   * Each call from a bootstrapped TEE sender records one attestation in the
+   * Each call from a bootstrapped TEE verifier records one attestation in the
    * pending statement named by the note digest. Until the bootstrap threshold is
    * reached, the call succeeds without changing the tree, nullifiers, liability
    * or balances. The call that reaches the threshold consumes the statement and
@@ -692,7 +692,7 @@ export class PrivacyPool extends Contract {
    * transaction combine notes created before and after a tree rotation.
    *
    * The inputs must all have been committed to the same owner chain address,
-   * which the proof reveals as the last public input. The TEE sender's logic sig
+   * which the proof reveals as the last public input. The TEE verifier's logic sig
    * has already checked the enclave's signature over this call's note digest; see
    * `attestPendingStatement`.
    */
@@ -700,12 +700,12 @@ export class PrivacyPool extends Contract {
     utxoOwnerChainAddressTxn: gtxn.Transaction,
     rootEpochs: uint64[],
   ) {
-    const senderIndex = this.assertTeeSender();
+    const verifierIndex = this.assertTeeVerifier();
 
     const note = this.attestPendingStatement(
       ACTION_SPEND,
       SPEND_SIGNALS,
-      senderIndex,
+      verifierIndex,
     );
     if (note.length === 0) {
       return;
@@ -771,17 +771,17 @@ export class PrivacyPool extends Contract {
    * The public inputs are read from the pending statement: the output leaf, then
    * the deposited amount. The amount must also equal the grouped payment, because
    * that is where the funds come from. `stageDeposit` and the grouped UltraHonk
-   * verifier ran in an earlier transaction group. The TEE sender's logic sig has
+   * verifier ran in an earlier transaction group. The TEE verifier's logic sig has
    * already checked the enclave's signature over this call's note digest; see
    * `attestPendingStatement`.
    */
   deposit(payment: gtxn.PaymentTxn) {
-    const senderIndex = this.assertTeeSender();
+    const verifierIndex = this.assertTeeVerifier();
 
     const note = this.attestPendingStatement(
       ACTION_DEPOSIT,
       DEPOSIT_SIGNALS,
-      senderIndex,
+      verifierIndex,
     );
     if (note.length === 0) {
       assert(
@@ -811,7 +811,7 @@ export class PrivacyPool extends Contract {
   /**
    * Record a TEE attestation for a withdrawal, committing it at the threshold.
    *
-   * Each call from a bootstrapped TEE sender records one attestation. Until the
+   * Each call from a bootstrapped TEE verifier records one attestation. Until the
    * bootstrap threshold is reached, the call succeeds without paying the
    * recipient or changing the tree, nullifiers, liability or balances. The call
    * that reaches the threshold consumes the statement and performs the
@@ -825,7 +825,7 @@ export class PrivacyPool extends Contract {
    *
    * The revealed recipient is bound to the `recipient` argument so the payout
    * destination is visible in the call, and the inner payment is atomic with the
-   * nullifier and tree updates. The TEE sender's logic sig has already checked the
+   * nullifier and tree updates. The TEE verifier's logic sig has already checked the
    * enclave's signature over this call's note digest; see
    * `attestPendingStatement`.
    */
@@ -834,12 +834,12 @@ export class PrivacyPool extends Contract {
     rootEpochs: uint64[],
     recipient: Account,
   ) {
-    const senderIndex = this.assertTeeSender();
+    const verifierIndex = this.assertTeeVerifier();
 
     const note = this.attestPendingStatement(
       ACTION_WITHDRAW,
       WITHDRAW_SIGNALS,
-      senderIndex,
+      verifierIndex,
     );
     if (note.length === 0) {
       return;

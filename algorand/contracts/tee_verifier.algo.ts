@@ -13,10 +13,10 @@ import {
 } from "@algorandfoundation/algorand-typescript";
 
 /**
- * The pool's TEE sender, as a logic signature.
+ * The pool's TEE verifier, as a logic signature.
  *
  * `PrivacyPool` authorizes its state-changing methods by the sender of the call
- * (`teeSenders`), and the enclave holds the only key that can send them. When
+ * (`teeVerifiers`), and the enclave holds the only key that can send them. When
  * that account is this logic sig instead of an Ed25519 account, *anyone* can
  * submit transactions from it, so the program has to re-establish the enclave's
  * authorization itself: it approves a call only if the enclave signed a digest
@@ -62,8 +62,8 @@ import {
  *  - `TMPL_POOL_APP_ID`: the `PrivacyPool` application id. The logic sig can only
  *    ever call (or fund) that app.
  */
-@logicsig({ name: "TeeSender", avmVersion: 11 })
-export class TeeSender extends LogicSig {
+@logicsig({ name: "TeeVerifier", avmVersion: 11 })
+export class TeeVerifier extends LogicSig {
   program(): boolean {
     // A logic sig account can be rekeyed by any transaction it approves, so
     // refuse rekeys outright.
