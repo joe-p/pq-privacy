@@ -7,6 +7,7 @@ import {
   Bytes,
   contract,
   Contract,
+  ensureBudget,
   FixedArray,
   Global,
   GlobalState,
@@ -44,10 +45,10 @@ const VERIFIER_KEY_DIGEST_SIZE = 32;
 /**
  * The number of public-input signals each pool circuit commits to.
  *
- * The contract pins these because it reads the proof's public inputs straight
- * out of the verifier transaction's note: the signal count is what tells a
- * deposit note from a spend note, and an unexpected count means the group is
- * pairing the wrong circuit with this method.
+ * The contract pins these because `stage*` reads the proof's public inputs
+ * straight out of the verifier transaction's note: the signal count is what
+ * tells a deposit note from a spend note, and an unexpected count means the
+ * group is pairing the wrong circuit with this method.
  */
 const DEPOSIT_SIGNALS: uint64 = 2;
 const SPEND_SIGNALS: uint64 = 8;
@@ -57,9 +58,9 @@ const WITHDRAW_SIGNALS: uint64 = 12;
 const INPUT_COUNT: uint64 = 2;
 
 /**
- * The prefix of a TEE call's note: the enclave's Ed25519 signature over the
- * SHA-512/256 digest of the statement it verified. The digest follows it, so a
- * TEE call's note is `[signature][digest]`.
+ * The prefix of an apply call's note: the enclave's Ed25519 signature over the
+ * SHA-512/256 digest of the statement it verified. The digest follows it, so an
+ * apply call's note is `[signature][digest]`.
  *
  * Ed25519 is 64 bytes. The enclave also produces an ML-DSA-65 signature over the
  * same digest, which will extend this prefix once the AVM can verify it.
@@ -67,10 +68,36 @@ const INPUT_COUNT: uint64 = 2;
 const TEE_SIGNATURE_SIZE: uint64 = 64;
 
 /** The SHA-512/256 digest of the attested statement that follows the signature */
-const TEE_DIGEST_SIZE: uint64 = 32;
+const TEE_DIGEST_SIZE = 32;
 
 /** An ARC-4 method selector */
 const SELECTOR_SIZE: uint64 = 4;
+
+/** The box-map prefix of proven statements waiting for the TEE apply call */
+const PENDING_BOX_PREFIX = "p";
+
+/**
+ * A pending statement's value layout.
+ *
+ * The box key is the digest the enclave signs. The value is
+ * `[1 byte action][32 byte stager][public inputs]`. The action tag binds the
+ * statement to the apply method that may consume it, and the stager address is
+ * where the pending-box MBR is refunded when the statement is applied.
+ */
+const PENDING_STATEMENT_HEADER_SIZE: uint64 = 1 + 32;
+
+/**
+ * Opcode budget for staging or consuming a pending statement.
+ *
+ * The default app-call budget is 700, and these paths hash the statement, touch
+ * a box and submit an inner payment. The group's fee payer covers the extra.
+ */
+const PENDING_STATEMENT_BUDGET: uint64 = 3000;
+
+/** The apply method a pending statement was staged for */
+const ACTION_DEPOSIT: uint64 = 1;
+const ACTION_SPEND: uint64 = 2;
+const ACTION_WITHDRAW: uint64 = 3;
 
 /**
  * Domain tag the enclave prefixes to every statement it signs
@@ -131,6 +158,13 @@ export class PrivacyPool extends Contract {
 
   nullifiers = BoxMap<Uint256, bytes<0>>({ keyPrefix: "n" });
 
+  // Proven statements waiting for the TEE's apply call, keyed by the digest the
+  // enclave signs. `stage*` creates one after the grouped UltraHonk verifier has
+  // checked the proof; the matching apply method consumes it after the TEE
+  // sender's logic sig has checked the enclave's signature over that digest.
+  // The box is funded by its stager and that MBR is refunded on apply.
+  pendingStatements = BoxMap<Uint256, bytes>({ keyPrefix: PENDING_BOX_PREFIX });
+
   // Total value of notes that have been deposited but not yet spent or
   // withdrawn. This is tracked separately from the app account balance so
   // storage growth can never consume funds backing outstanding notes.
@@ -140,11 +174,11 @@ export class PrivacyPool extends Contract {
   // bootstrapped. There is no way to add or remove one afterwards, so replacing a
   // TEE means deploying a new app. The TEE sender is normally the `TeeSender`
   // logic sig, whose program verifies the enclave's signature over the attested
-  // digest; `assertTeeAttestation` then matches that digest to the public inputs
-  // each call acts on.
+  // digest; `consumePendingStatement` then matches that digest to the staged
+  // public inputs each apply call acts on.
   teeSenders = BoxMap<Account, bytes<0>>({ keyPrefix: "s" });
 
-  // The HonkVerifier logic sig addresses allowed to verify a proof in the same
+  // The HonkVerifier logic sig addresses allowed to verify a proof in a stage
   // group. Each circuit has its own verifier key, and therefore its own logic
   // sig address, so the pool authorizes a set of them at bootstrap time.
   zkVerifiers = BoxMap<Account, bytes<0>>({ keyPrefix: "v" });
@@ -230,10 +264,10 @@ export class PrivacyPool extends Contract {
    * logic sig.
    *
    * The verifier's transaction carries the proof's public inputs in its note, so
-   * its sender is what proves a proof was checked in this group. The contract
-   * then reads the pool inputs from that note instead of trusting a separate
-   * argument list, which is what stops a relayer from substituting values the
-   * proof never authorized.
+   * its sender is what proves a proof was checked in this group. The stage method
+   * then records those inputs under the digest the enclave signs instead of
+   * trusting a separate argument list, which is what stops a relayer from
+   * substituting values the proof never authorized.
    */
   private assertZkVerifier(txnFromZkVerifier: gtxn.Transaction) {
     assert(
@@ -243,51 +277,137 @@ export class PrivacyPool extends Contract {
   }
 
   /**
-   * Assert the TEE call carries an attestation of exactly the public inputs the
-   * verifier transaction approved.
+   * Verify-and-stage one proven statement for a later TEE apply call.
    *
-   * The TEE sender is normally the `TeeSender` logic sig, and anyone can submit
-   * transactions from a logic sig's address. That program re-establishes the
-   * enclave's authorization by checking the enclave's Ed25519 signature over the
-   * digest in this call's note, but it never sees the proof's public inputs - they
-   * live in the grouped verifier transaction's note - so the digest alone says
-   * nothing about what was proven.
+   * `stage*` is permissionless: the grouped verifier transaction is the only
+   * authorization, and its note must contain exactly the public inputs of this
+   * circuit. The statement is stored under the digest the enclave signs, so the
+   * apply call can later prove the enclave attested to exactly these inputs.
    *
-   * Rebuilding the signed statement here closes that gap. The enclave signs
-   * `sha512_256(domain || sha256(verifier.pkv) || u32be count || public inputs)`,
-   * so if the note's digest equals the digest of the public inputs the grouped
-   * verifier transaction approved, under the key digest pinned for this method,
-   * the enclave must have attested exactly those inputs for exactly that circuit.
-   *
-   * The note layout is required of every TEE sender, so a call reads the same way
-   * whether the enclave's key signed it directly or through the logic sig.
+   * The stager funds the pending box's MBR. The exact cost is measured rather
+   * than assumed, so the check stays correct if the box encoding changes. The
+   * apply call refunds that MBR when it deletes the box.
    */
-  private assertTeeAttestation(txnFromZkVerifier: gtxn.Transaction) {
-    const attestation = Txn.note;
+  private stageStatement(
+    zkVerifierTxn: gtxn.Transaction,
+    mbrPayment: gtxn.PaymentTxn,
+    action: uint64,
+    signalCount: uint64,
+  ): void {
+    ensureBudget(PENDING_STATEMENT_BUDGET);
+    this.assertZkVerifier(zkVerifierTxn);
 
+    const publicInputs = zkVerifierTxn.note;
+    assert(
+      publicInputs.length === signalCount * FIELD_ELEMENT_SIZE,
+      "unexpected public input count",
+    );
+
+    assert(
+      mbrPayment.receiver === Global.currentApplicationAddress,
+      "pending box MBR must be paid to the pool",
+    );
+    assert(
+      mbrPayment.sender === Txn.sender,
+      "stager must fund the pending box",
+    );
+
+    // This is the digest the enclave signs for the same statement. The stage
+    // method is pinned to the same verifier-key digest as the apply method, so
+    // the box key and the attestation digest agree.
+    const digest = op
+      .sha512_256(
+        MESSAGE_DOMAIN.concat(methodVerifierKeyDigest())
+          .concat(op.extract(op.itob(signalCount), 4, 4))
+          .concat(publicInputs),
+      )
+      .toFixed<typeof TEE_DIGEST_SIZE>({ length: TEE_DIGEST_SIZE });
+
+    const pendingBox = this.pendingStatements(new Uint256(digest));
+    assert(!pendingBox.exists, "statement is already pending");
+
+    const preMbr = Global.currentApplicationAddress.minBalance;
+    pendingBox.create({
+      size: PENDING_STATEMENT_HEADER_SIZE + signalCount * FIELD_ELEMENT_SIZE,
+    });
+    pendingBox.value = op
+      .extract(op.itob(action), 7, 1)
+      .concat(Txn.sender.bytes)
+      .concat(publicInputs);
+    const postMbr = Global.currentApplicationAddress.minBalance;
+    const boxMbr: uint64 = postMbr - preMbr;
+
+    assert(
+      mbrPayment.amount === boxMbr,
+      "pending box MBR payment must match the box cost",
+    );
+  }
+
+  /**
+   * Consume the pending statement the TEE attestation in this call's note covers.
+   *
+   * The `TeeSender` logic sig has already verified the enclave's Ed25519 signature
+   * over the digest in the note. The pool's job is to prove that digest belongs to
+   * the public inputs that were staged: it looks the box up by the note's digest,
+   * checks the action, and rebuilds
+   * `sha512_256(domain || sha256(verifier.pkv) || u32be count || public inputs)`
+   * from the box value under the verifier-key digest pinned to this apply method.
+   *
+   * The box is deleted and its measured MBR refunded to the stager before the
+   * caller makes any tree or money changes, so a failed apply reverts the box
+   * deletion along with everything else.
+   */
+  private consumePendingStatement(action: uint64, signalCount: uint64): bytes {
+    ensureBudget(PENDING_STATEMENT_BUDGET);
+    const attestation = Txn.note;
     assert(
       attestation.length === TEE_SIGNATURE_SIZE + TEE_DIGEST_SIZE,
       "missing TEE attestation",
     );
 
-    // Rebuild the statement the enclave signed from public data only: the
-    // grouped verifier transaction's public inputs, the verifier-key digest this
-    // method is pinned to, and the signal count the enclave includes.
-    const publicInputs = txnFromZkVerifier.note;
-    const message = MESSAGE_DOMAIN.concat(methodVerifierKeyDigest())
-      .concat(
-        op.extract(op.itob(publicInputs.length / FIELD_ELEMENT_SIZE), 4, 4),
-      )
-      .concat(publicInputs);
+    const digest = op
+      .extract(attestation, TEE_SIGNATURE_SIZE, TEE_DIGEST_SIZE)
+      .toFixed<typeof TEE_DIGEST_SIZE>({ length: TEE_DIGEST_SIZE });
+    const pendingBox = this.pendingStatements(new Uint256(digest));
+    assert(pendingBox.exists, "pending statement not found");
 
-    // Only the digest is attested. Recomputing it here is what binds the
-    // enclave's signature to the public inputs the verifier transaction proved,
-    // so a valid attestation cannot be replayed with different inputs.
+    const staged = pendingBox.get({ default: Bytes() });
     assert(
-      op.extract(attestation, TEE_SIGNATURE_SIZE, TEE_DIGEST_SIZE) ===
-        op.sha512_256(message),
-      "TEE attestation digest does not match the verifier's public inputs",
+      staged.length ===
+        PENDING_STATEMENT_HEADER_SIZE + signalCount * FIELD_ELEMENT_SIZE,
+      "unexpected staged statement",
     );
+    assert(
+      op.btoi(op.extract(staged, 0, 1)) === action,
+      "staged action does not match the method",
+    );
+
+    const publicInputs = op.extract(
+      staged,
+      PENDING_STATEMENT_HEADER_SIZE,
+      signalCount * FIELD_ELEMENT_SIZE,
+    );
+
+    const message = MESSAGE_DOMAIN.concat(methodVerifierKeyDigest())
+      .concat(op.extract(op.itob(signalCount), 4, 4))
+      .concat(publicInputs);
+    assert(
+      op.sha512_256(message) === digest,
+      "TEE attestation digest does not match the staged public inputs",
+    );
+
+    const stager = Account(op.extract(staged, 1, 32));
+
+    const preMbr = Global.currentApplicationAddress.minBalance;
+    pendingBox.delete();
+    const postMbr = Global.currentApplicationAddress.minBalance;
+    const refund: uint64 = preMbr - postMbr;
+
+    if (refund > 0) {
+      itxn.payment({ receiver: stager, amount: refund }).submit();
+    }
+
+    return publicInputs;
   }
 
   private noteFieldElement(
@@ -391,11 +511,58 @@ export class PrivacyPool extends Contract {
   }
 
   /**
+   * Stage a proven deposit statement for the TEE apply call.
+   *
+   * Permissionless: the grouped UltraHonk verifier transaction is the only
+   * authorization. The stager funds the pending box and is refunded when the
+   * statement is applied. See `stageStatement`.
+   */
+  stageDeposit(
+    zkVerifierTxn: gtxn.Transaction,
+    mbrPayment: gtxn.PaymentTxn,
+  ) {
+    this.stageStatement(
+      zkVerifierTxn,
+      mbrPayment,
+      ACTION_DEPOSIT,
+      DEPOSIT_SIGNALS,
+    );
+  }
+
+  /** Stage a proven spend statement for the TEE apply call. */
+  stageSpend(
+    zkVerifierTxn: gtxn.Transaction,
+    mbrPayment: gtxn.PaymentTxn,
+  ) {
+    this.stageStatement(
+      zkVerifierTxn,
+      mbrPayment,
+      ACTION_SPEND,
+      SPEND_SIGNALS,
+    );
+  }
+
+  /** Stage a proven withdrawal statement for the TEE apply call. */
+  stageWithdraw(
+    zkVerifierTxn: gtxn.Transaction,
+    mbrPayment: gtxn.PaymentTxn,
+  ) {
+    this.stageStatement(
+      zkVerifierTxn,
+      mbrPayment,
+      ACTION_WITHDRAW,
+      WITHDRAW_SIGNALS,
+    );
+  }
+
+  /**
    * Spend input notes and append output notes.
    *
-   * The proof's public inputs are read from `zkVerifierTxn`'s note, in the order
-   * the circuit declares them: two Merkle roots, two nullifiers, two output
-   * commitments, the pool fee, and the owner chain address of the inputs.
+   * The public inputs are read from the pending statement the TEE attestation in
+   * this call's note covers, in the order the circuit declares them: two Merkle
+   * roots, two nullifiers, two output commitments, the pool fee, and the owner
+   * chain address of the inputs. `stageSpend` and the grouped UltraHonk verifier
+   * ran in an earlier transaction group.
    *
    * Each input supplies the Merkle root it was proven against and the epoch that
    * root belongs to. Inputs may come from different epochs, which lets a
@@ -404,23 +571,16 @@ export class PrivacyPool extends Contract {
    * The inputs must all have been committed to the same owner chain address,
    * which the proof reveals as the last public input.
    *
-   * This call's note carries the enclave's attestation of those same public
-   * inputs; see `assertTeeAttestation`.
+   * The TEE sender's logic sig has already checked the enclave's signature over
+   * this call's note digest; see `consumePendingStatement`.
    */
   spend(
-    zkVerifierTxn: gtxn.Transaction,
     utxoOwnerChainAddressTxn: gtxn.Transaction,
     rootEpochs: uint64[],
   ) {
     this.assertTeeSender();
-    this.assertZkVerifier(zkVerifierTxn);
-    this.assertTeeAttestation(zkVerifierTxn);
 
-    const note = zkVerifierTxn.note;
-    assert(
-      note.length === SPEND_SIGNALS * FIELD_ELEMENT_SIZE,
-      "unexpected public input count",
-    );
+    const note = this.consumePendingStatement(ACTION_SPEND, SPEND_SIGNALS);
     assert(
       rootEpochs.length === INPUT_COUNT,
       "Epoch count must match input count",
@@ -473,23 +633,21 @@ export class PrivacyPool extends Contract {
   /**
    * Append a deposit note commitment to the tree.
    *
-   * The creator (the proof verifier/relayer) calls this after validating a
-   * deposit proof. The proof's public inputs are read from `zkVerifierTxn`'s
-   * note: the output leaf, then the deposited amount. The amount must also equal
-   * the grouped payment, because that is where the funds come from.
+   * The public inputs are read from the pending statement the TEE attestation in
+   * this call's note covers: the output leaf, then the deposited amount. The
+   * amount must also equal the grouped payment, because that is where the funds
+   * come from. `stageDeposit` and the grouped UltraHonk verifier ran in an
+   * earlier transaction group.
    *
-   * This call's note carries the enclave's attestation of those same public
-   * inputs; see `assertTeeAttestation`.
+   * The TEE sender's logic sig has already checked the enclave's signature over
+   * this call's note digest; see `consumePendingStatement`.
    */
-  deposit(zkVerifierTxn: gtxn.Transaction, payment: gtxn.PaymentTxn) {
+  deposit(payment: gtxn.PaymentTxn) {
     this.assertTeeSender();
-    this.assertZkVerifier(zkVerifierTxn);
-    this.assertTeeAttestation(zkVerifierTxn);
 
-    const note = zkVerifierTxn.note;
-    assert(
-      note.length === DEPOSIT_SIGNALS * FIELD_ELEMENT_SIZE,
-      "unexpected public input count",
+    const note = this.consumePendingStatement(
+      ACTION_DEPOSIT,
+      DEPOSIT_SIGNALS,
     );
 
     const utxoLeaf = this.noteFieldElementU256(note, 0);
@@ -512,32 +670,29 @@ export class PrivacyPool extends Contract {
   /**
    * Spend input notes, append a change note, and pay a public recipient.
    *
-   * The proof's public inputs are read from `zkVerifierTxn`'s note: two roots,
-   * two nullifiers, the change commitment, the recipient's address as four
-   * big-endian uint64 limbs, the withdrawal amount, the pool fee, and the owner
-   * chain address of the inputs.
+   * The public inputs are read from the pending statement the TEE attestation in
+   * this call's note covers: two roots, two nullifiers, the change commitment,
+   * the recipient's address as four big-endian uint64 limbs, the withdrawal
+   * amount, the pool fee, and the owner chain address of the inputs. `stageWithdraw`
+   * and the grouped UltraHonk verifier ran in an earlier transaction group.
    *
    * The revealed recipient is bound to the `recipient` argument so the payout
    * destination is visible in the call, and the inner payment is atomic with the
    * nullifier and tree updates.
    *
-   * This call's note carries the enclave's attestation of those same public
-   * inputs; see `assertTeeAttestation`.
+   * The TEE sender's logic sig has already checked the enclave's signature over
+   * this call's note digest; see `consumePendingStatement`.
    */
   withdraw(
-    zkVerifierTxn: gtxn.Transaction,
     utxoOwnerChainAddressTxn: gtxn.Transaction,
     rootEpochs: uint64[],
     recipient: Account,
   ) {
     this.assertTeeSender();
-    this.assertZkVerifier(zkVerifierTxn);
-    this.assertTeeAttestation(zkVerifierTxn);
 
-    const note = zkVerifierTxn.note;
-    assert(
-      note.length === WITHDRAW_SIGNALS * FIELD_ELEMENT_SIZE,
-      "unexpected public input count",
+    const note = this.consumePendingStatement(
+      ACTION_WITHDRAW,
+      WITHDRAW_SIGNALS,
     );
     assert(
       rootEpochs.length === INPUT_COUNT,

@@ -41,13 +41,13 @@ import {
  * note = [64 byte Ed25519 signature][32 byte SHA-512/256 digest]
  * ```
  *
- * A logic sig never sees the proof's public inputs - they live in the grouped
- * verifier transaction's note - so it cannot rebuild the message. It only checks
- * that the enclave signed the digest in the note. `PrivacyPool` recomputes the
- * digest from the verifier transaction's public inputs and its pinned
- * verifier-key digest, and refuses the call unless the two match; that is what
- * stops an attestation from being replayed against different public inputs or
- * another circuit.
+ * A logic sig never sees the proof's public inputs - they live in the pending
+ * statement the stage group recorded under this digest - so it cannot rebuild
+ * the message. It only checks that the enclave signed the digest in the note.
+ * `PrivacyPool` recomputes the digest from the staged public inputs and its
+ * pinned verifier-key digest, and refuses the call unless the two match; that is
+ * what stops an attestation from being replayed against different public inputs
+ * or another circuit.
  *
  * The enclave also produces an ML-DSA-65 signature per statement; that half will
  * be verified here (and will lengthen the attestation prefix) once the AVM
@@ -55,9 +55,10 @@ import {
  *
  * Template variables:
  *  - `TMPL_ED25519_PUBKEY`: the enclave's Ed25519 public key (32 bytes).
- *  - `TMPL_ALLOWED_METHODS`: the 4 byte ARC-4 selector of every pool method the
- *    enclave may authorize. Anything else - `bootstrap`, ... - has no statement
- *    for the enclave to sign and is refused here.
+ *  - `TMPL_ALLOWED_METHODS`: the 4 byte ARC-4 selector of every group-2 apply
+ *    method the enclave may authorize. Anything else - `bootstrap`, the stage
+ *    methods, ... - is refused here; `stage*` is permissionless and does not
+ *    carry an enclave signature.
  *  - `TMPL_POOL_APP_ID`: the `PrivacyPool` application id. The logic sig can only
  *    ever call (or fund) that app.
  */
@@ -110,7 +111,7 @@ export class TeeSender extends LogicSig {
     const digest = op.extract(note, ED25519_SIGNATURE_SIZE, DIGEST_SIZE);
 
     // The enclave signed this digest. `PrivacyPool` is what proves the digest
-    // belongs to the public inputs the grouped verifier transaction approved.
+    // belongs to the public inputs the stage group recorded.
     assert(
       op.ed25519verifyBare(digest, signature, enclavePublicKey()),
       "TEE attestation signature is invalid",

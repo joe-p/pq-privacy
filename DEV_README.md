@@ -408,7 +408,9 @@ const { group, verifierAddress } = await buildVerificationGroup({
   publicInputs: proof.publicInputs,
   feePayer,
 });
-// Append application calls to `group`, then execute or simulate it.
+// Group 1: add the pool's stageDeposit call to `group`, then execute it.
+// Group 2: submit the enclave-attested deposit/spend/withdraw apply call. Spend
+// and withdraw apply calls need an AVM access list (see the contract section).
 ```
 
 Proofs are `{ proof: Uint8Array, publicInputs: Uint8Array }`, with public inputs
@@ -761,11 +763,38 @@ The Algorand contract in `algorand/contracts/privacy_pool.algo.ts` exposes:
 
 ```text
 bootstrap(teeSenders, zkVerifiers)
-deposit(zkVerifierTxn, payment)
+stageDeposit(zkVerifierTxn, mbrPayment)
+stageSpend(zkVerifierTxn, mbrPayment)
+stageWithdraw(zkVerifierTxn, mbrPayment)
+deposit(payment)
+spend(utxoOwnerChainAddressTxn, rootEpochs)
+withdraw(utxoOwnerChainAddressTxn, rootEpochs, recipient)
 sealEpoch()
-spend(zkVerifierTxn, utxoOwnerChainAddressTxn, rootEpochs)
-withdraw(zkVerifierTxn, utxoOwnerChainAddressTxn, rootEpochs, recipient)
 ```
+
+A transaction is submitted in two groups:
+
+1. **Verify and stage.** The client submits the UltraHonk verification group
+   together with `stageDeposit`, `stageSpend` or `stageWithdraw`. The verifier
+   logic sig proves the proof on chain, and the stage call records the proof's
+   public inputs in the pool's `pendingStatements` box map under the digest the
+   enclave will sign. Staging is permissionless: the grouped verifier
+   transaction is the only authorization. The stager pays the pending box's MBR.
+2. **Attest and apply.** A separate group carries the `TeeSender` logic sig's
+   call to `deposit`, `spend` or `withdraw`. The logic sig checks the enclave's
+   signature over the digest in the note; the pool loads the pending statement
+   for that digest, checks it belongs to this apply method, deletes the box and
+   refunds its MBR to the stager, then performs the tree, nullifier, liability
+   and payment changes atomically.
+
+The two groups are independent: a client may stage one or more statements and
+apply them later, and the same stage group can be submitted by any funded
+relayer. The API is designed for a separate apply group; combining both phases
+in one group would also require explicitly listing resources for the stage app
+call, because the apply call disables automatic resource population. An applied
+statement refunds its pending-box MBR; a statement that is never applied keeps
+that MBR in the app, and can still be applied later because the pending box has
+no expiry in this version.
 
 The note tree is addressed by four box keys - `state`, `rootCache`, `zeroHashes`
 and the `epochBoxes` prefix - which are compiler constants in
@@ -790,36 +819,64 @@ The authorized TEE senders are stored separately from the app creator and are
 supplied as an argument to `bootstrap`. They can be any accounts, not
 necessarily the creator. The set is fixed at bootstrap: there is no way to add
 or remove a sender afterwards, so replacing a TEE means deploying a new app.
-Every state-changing method requires the caller to be one of them.
+The apply methods (`deposit`, `spend`, `withdraw` and the test-only `sealEpoch`)
+require the caller to be one of them. The `stage*` methods are deliberately
+permissionless: their only authorization is the grouped UltraHonk verifier
+transaction and the pinned public-input layout.
 
 The TEE sender is normally the `TeeSender` logic sig in
 `algorand/contracts/tee_sender.algo.ts`, whose address is handed to `bootstrap`.
-Its program verifies the enclave's signature over the public inputs, so a call
-from that address only succeeds when the enclave attested to the statement it
-acts on (see [The TEE sender attests to the public inputs](#the-tee-sender-attests-to-the-public-inputs)).
+Its program verifies the enclave's signature over the attestation digest, so a
+call from that address only succeeds when the enclave attested to the statement
+the apply call acts on (see [The TEE sender attests to the public inputs](#the-tee-sender-attests-to-the-public-inputs)).
 
-### Proofs are checked on chain
+### Proofs are checked on chain, then staged
 
 Every circuit has its own UltraHonk verification key, so every circuit has its
 own `HonkVerifier` logic sig address. `bootstrap` therefore takes a set of
-verifier addresses, and each pool method requires a grouped transaction whose
-sender is one of them. Before the app call runs, the verifier's logic sig has
-already checked the proof in the same group, so the app call can only succeed
-when a proof really was verified.
+verifier addresses, and each `stage*` method requires a grouped transaction
+whose sender is one of them. Before the stage app call runs, the verifier's
+logic sig has already checked the proof in the same group, so a statement can
+only be staged when a proof really was verified.
 
-### The public inputs come from the verifier's note
+The stage and apply methods are deliberately separated. The apply methods do not
+take a verifier transaction and do not re-check the proof: they consume the
+pending statement the stage group recorded. The TEE signature in the apply
+group is what authorizes the transition, and the pending statement is what ties
+that signature to the public inputs the verifier approved.
 
-The verifier's transaction carries the proof's public inputs in its note, and
-the contract reads the pool inputs straight out of it. No root, nullifier, leaf,
-fee, owner address or amount is passed as an app argument, so a relayer cannot
-submit values the proof never authorised. The pinned layout is what tells the
-circuits apart: a note of the wrong length means the wrong circuit.
+### The public inputs are staged under the attestation digest
 
-| method     | public-input field elements (in order)                                                                                    |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `deposit`  | output leaf, deposit amount                                                                                               |
-| `spend`    | 2 roots, 2 nullifiers, 2 output commitments, fee, owner chain address                                                     |
-| `withdraw` | 2 roots, 2 nullifiers, change commitment, recipient (4 big-endian u64 limbs), withdrawal amount, fee, owner chain address |
+The verifier's transaction carries the proof's public inputs in its note. A
+`stage*` call reads the pool inputs straight out of that note, computes
+
+```text
+digest = sha512_256(domain || sha256(verifier.pkv) || u32be count || public inputs)
+```
+
+and creates `pendingStatements[digest]`. The value is
+
+```text
+[1 byte action][32 byte stager][public inputs]
+```
+
+The action binds the statement to one apply method, and the stager is the
+account the pending box MBR is refunded to. No root, nullifier, leaf, fee, owner
+address or amount is passed as an apply argument, so a relayer cannot submit
+values the proof never authorised. The pinned layout is what tells the circuits
+apart: a note of the wrong length means the wrong circuit.
+
+| stage method     | apply method | public-input field elements (in order)                                                                                    |
+| ---------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `stageDeposit`   | `deposit`    | output leaf, deposit amount                                                                                               |
+| `stageSpend`     | `spend`      | 2 roots, 2 nullifiers, 2 output commitments, fee, owner chain address                                                     |
+| `stageWithdraw`  | `withdraw`   | 2 roots, 2 nullifiers, change commitment, recipient (4 big-endian u64 limbs), withdrawal amount, fee, owner chain address |
+
+The apply call's note is `[64 byte Ed25519 signature][32 byte digest]`. The pool
+looks the pending box up by that digest, checks the stored action matches the
+method and the stored inputs hash back to the digest under the method's pinned
+verifier key, then deletes the box and refunds its measured MBR to the stager
+before making any tree or money changes.
 
 Amounts arrive as 32-byte field elements, so the contract checks that the top 24
 bytes are zero before reading them as `uint64`; its fee and amount arithmetic is
@@ -827,8 +884,12 @@ therefore provably 64-bit. `withdraw` also rebuilds the recipient's address from
 its four limbs and asserts it matches the `recipient` argument, which keeps the
 payout destination visible in the call.
 
+- `stageDeposit`, `stageSpend` and `stageWithdraw` are permissionless. Each
+  requires a grouped verifier transaction, checks the note length for its
+  circuit, and requires an MBR payment from the stager that exactly matches the
+  pending box's measured cost.
 - `deposit` reads the deposit amount from the grouped payment, checks that the
-  payment goes to the app and that it matches the proof's public input, then
+  payment goes to the app and that it matches the staged public input, then
   appends the deposit commitment to the tree.
 - `sealEpoch` seals the current tree as an epoch and starts a fresh tree. It is
   normally triggered automatically when the tree fills, but the current sender
@@ -855,12 +916,34 @@ Roots from the current epoch are checked against the recent-root cache. Roots
 from older epochs are checked against the final root stored in that epoch's box,
 so rotating the tree never makes unspent notes unspendable.
 
-A sealed-epoch withdrawal touches eight boxes (two nullifiers, the epoch box, the
-two authorization boxes and the tree's state, root-cache and zero-hash boxes),
-which with the recipient account is one reference over the AVM's limit of eight
-per app call. Paying a distinct recipient from a sealed epoch therefore needs
-either fewer boxes or an AVM access list; the contract tests pay the pool itself
-in that case.
+### Reference limit and the access list
+
+A spend or withdrawal apply call touches the authorized-sender box, the pending
+box, two nullifier boxes, and the tree's state, root-cache and zero-hash boxes.
+A sealed epoch adds an epoch box, and a withdrawal adds the recipient and stager
+accounts. That is more than the legacy limit of eight accounts, apps, assets and
+boxes per app call.
+
+`deposit` fits in the legacy arrays and the composer populates its resources
+automatically. `spend` and `withdraw` instead use the AVM access list, which
+allows up to 16 entries and is mutually exclusive with the legacy arrays. A
+client building these apply calls must list every resource explicitly and set
+`populateAppCallResources = false` on the composer; otherwise the composer tries
+to populate a box into the access-list transaction and fails.
+
+The resources to list are:
+
+- the `teeSenders` box (`"s" || TEE sender`);
+- the pending box (`"p" || note digest`);
+- the two nullifier boxes (`"n" || nullifier`);
+- the tree's `"us"`, `"uc"` and `"uz"` boxes;
+- the epoch box (`"ue" || u64be(epoch / 32)`) for each input epoch, plus the
+  current epoch's box because an automatic rotation may create it;
+- the stager account and, for a withdrawal, the recipient account unless it is
+  the pool itself.
+
+`algorand/src/pool.ts::poolApplyAccessList` builds this list; the tests wrap it
+with their default verifier-key digest in `test/helpers.ts::applyAccessList`.
 
 ### The TEE sender attests to the public inputs
 
@@ -892,17 +975,17 @@ note = [64 byte Ed25519 signature][32 byte SHA-512/256 digest]
 
 The logic sig checks the signature over the digest against the enclave's
 Ed25519 key, both pinned at compile time (`TMPL_ED25519_PUBKEY`). It never sees
-the proof's public inputs - they live in the grouped verifier transaction's note
-- so it cannot rebuild the message, and it does not try. It also allows only the
-three proof methods' selectors (`TMPL_ALLOWED_METHODS`) and the pool app id it
-may call or fund (`TMPL_POOL_APP_ID`).
+the proof's public inputs - they live in the pending statement the stage group
+recorded - so it cannot rebuild the message, and it does not try. It also allows
+only the group-2 apply methods' selectors (`TMPL_ALLOWED_METHODS`) and the pool
+app id it may call or fund (`TMPL_POOL_APP_ID`).
 
 `PrivacyPool` is what checks the digest was computed correctly. `spend`,
-`deposit` and `withdraw` rebuild
+`deposit` and `withdraw` load the pending box named by the note digest, rebuild
 `sha512_256(domain || sha256(verifier.pkv) || u32be count || public inputs)` from
-the verifier transaction's note, hash it with the `sha512_256` opcode, and
-refuse the call unless it equals the digest in the attestation. The key digest
-comes from the pool's own compile-time table (`TMPL_ALLOWED_METHODS` in
+the box value, hash it with the `sha512_256` opcode, and refuse the call unless
+it equals both the note digest and the box key. The key digest comes from the
+pool's own compile-time table (`TMPL_ALLOWED_METHODS` in
 `privacy_pool.algo.ts`, deployed through ARC-56 template variables), so an
 attestation the enclave made for one circuit cannot be reused for another, and
 one made for different public inputs cannot be replayed. That comparison is the
@@ -910,12 +993,13 @@ one thing verifying the signature alone cannot prevent.
 
 Two consequences of an lsig sender:
 
-- The program only approves the three proof methods above plus the pool's
+- The program only approves the three apply methods above plus the pool's
   zero-amount fee-coverage payment, which can only move the TEE's balance into
-  the pool. It refuses `sealEpoch`, because the enclave signs proof statements
-  and an epoch seal is not one of them. Sealing still happens automatically when
-  the tree fills; an operator that needs to seal a partial epoch has to be
-  allowlisted as a TEE sender in its own right.
+  the pool. It refuses the permissionless `stage*` methods and `sealEpoch`,
+  because the enclave signs proof statements and neither a stage call nor an
+  epoch seal is one of them. Sealing still happens automatically when the tree
+  fills; an operator that needs to seal a partial epoch has to be allowlisted as
+  a TEE sender in its own right.
 - The enclave also produces an ML-DSA-65 signature over the same digest. The
   logic sig will verify that half too once the AVM can, which lengthens the
   attestation prefix (`TEE_SIGNATURE_SIZE` / `TEE_DIGEST_SIZE` in
@@ -941,34 +1025,38 @@ fee checks through [`@algosdk/future`](https://github.com/algorandfoundation/alg
 There are three suites:
 
 - `test/privacy_pool.e2e.test.ts` exercises the contract's logic directly. Its
-  calls carry hand-built public-input notes from a plain account that the test
-  allowlists as a verifier, so it is fast and needs no proving. It covers the
-  bootstrap, tree, epoch, nullifier, liability, balance and fee rules.
+  stage groups carry hand-built public-input notes from a plain account that the
+  test allowlists as a verifier, so it is fast and needs no proving. It covers
+  the bootstrap, stage/apply split, pending-box MBR and refund, tree, epoch,
+  nullifier, liability, balance and fee rules.
 - `test/privacy_pool.proofs.e2e.test.ts` is the proof-backed end-to-end run. It
   proves the deposit, spend and withdrawal circuits with the SDK, submits each
-  proof's real `HonkVerifier` group in the same Algorand group as the app call,
-  and checks that the pool state and public balances match. It also asserts that
-  an unlisted verifier, another circuit's note, a replayed nullifier and a
-  substituted recipient are all rejected on chain.
+  proof's real `HonkVerifier` group together with the `stage*` call, and then
+  submits the enclave-attested apply group. It checks that the pool state and
+  public balances match, and asserts that an unlisted verifier, another
+  circuit's note, a replayed nullifier and a substituted recipient are all
+  rejected on chain.
 - The same file runs the attestation path against the real enclave binary, over
   its TCP socket, when the toolchain is installed. `test/sgx-enclave.ts` starts
   `sgx-app` (host build, mock SGX backend) plus its `storage-shim`, proves one
   deposit statement with both backends - ProveKit, which the enclave verifies
-  before signing, and UltraHonk, which the pool's verifier transaction proves on
-  chain - and asks the enclave for its signature with `0x03`. The returned
-  message must equal the encoding rebuilt in TypeScript, and the signature is
-  then spent through the `TeeSender` logic sig in a real pool call. It also
-  checks that the same signature presented with another proven statement is
-  rejected on chain. It needs `cargo`, `nargo` and `provekit-cli`
+  before signing, and UltraHonk, which the stage group's verifier transaction
+  proves on chain - and asks the enclave for its signature with `0x03`. The
+  returned message must equal the encoding rebuilt in TypeScript, the statement
+  is staged, and the signature is then spent through the `TeeSender` logic sig
+  in a real apply call. It also checks that the same signature presented with
+  another staged statement is rejected on chain. It needs `cargo`, `nargo` and
+  `provekit-cli`
   (`e2e/src/bin/provekit-artifacts.rs` produces the ProveKit artifacts) and is
   skipped when they are missing.
 - `test/privacy_pool.tee_sender.e2e.test.ts` bootstraps with the `TeeSender`
-  logic sig as the TEE sender and runs deposit, spend and withdrawal through it.
-  The enclave's key is emulated locally (`signTeeAttestation` in
-  `src/tee-sender.ts`); the logic sig itself is assembled by algod and executed
-  by the network. It also checks that forged attestations, an unpinned signing
-  key, an attestation for another circuit, public inputs the enclave never signed,
-  un-attestable methods and payments anywhere but the pool are all rejected.
+  logic sig as the TEE sender, stages statements from an ordinary funded relayer,
+  and runs deposit, spend and withdrawal through the logic sig. The enclave's key
+  is emulated locally (`signTeeAttestation` in `src/tee-sender.ts`); the logic
+  sig itself is assembled by algod and executed by the network. It also checks
+  that forged attestations, an unpinned signing key, an attestation for another
+  circuit, public inputs the enclave never signed, un-attestable methods and
+  payments anywhere but the pool are all rejected.
 - `test/tee_attestation.test.ts` pins the attestation encoding against `sgx-app`'s
   `encode_message` and the ARC-4 selectors the logic sig maps to verifier-key
   digests, so a change on either side of the interface shows up as a failure.

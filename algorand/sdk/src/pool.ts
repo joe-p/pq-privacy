@@ -182,9 +182,10 @@ export function addressLimbs(address: Uint8Array | string): [U64, U64, U64, U64]
  * The public inputs each circuit commits to, in the order the circuit declares
  * them.
  *
- * The contract reads them straight out of the verifier transaction's note, so
- * this layout is a protocol detail: changing a circuit's `pub` arguments changes
- * it. `encodePublicInputs` is the mirror image of the contract's parsing.
+ * The pool's stage call reads them straight out of the verifier transaction's
+ * note, so this layout is a protocol detail: changing a circuit's `pub`
+ * arguments changes it. `encodePublicInputs` is the mirror image of the
+ * contract's parsing.
  */
 export type PublicInputs = {
   deposit: {

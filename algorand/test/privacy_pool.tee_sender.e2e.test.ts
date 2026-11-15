@@ -3,12 +3,14 @@ import { beforeAll, describe, expect, it } from 'vitest'
 import { POOL_TEE_METHODS, signTeeAttestation, TeeSender } from '../src/tee-sender'
 import type { TestPrivacyPoolClient } from '../generated/TestPrivacyPoolClient'
 import {
+  applyAccessList,
   bootstrap,
   DEFAULT_POOL_FEE,
   defaultEpochs,
   depositNote,
   deployApp,
   enclave,
+  getProoflessRelayer,
   getProoflessVerifier,
   lastRoot,
   localnet,
@@ -17,7 +19,7 @@ import {
   senderKeys,
   signerPayment,
   spendNote,
-  verifierNoteTxn,
+  stageStatement,
   withdrawNote,
   type Account,
 } from './helpers'
@@ -120,7 +122,7 @@ describe('TeeSender logic sig', () => {
 
   it('deposits with an attested deposit proof', async () => {
     const publicInputs = depositNote({ utxoLeaf: 1_001n, depositAmount: DEPOSIT_AMOUNT })
-    const zkVerifierTxn = await verifierNoteTxn(verifier, publicInputs)
+    await stageStatement(appClient, 'deposit', await getProoflessRelayer(), publicInputs, { verifier })
 
     await feePayerPayment()
       .addMethodCall(
@@ -129,7 +131,6 @@ describe('TeeSender logic sig', () => {
           staticFee: 0n,
           note: attest(DEPOSIT_KEY_DIGEST, publicInputs),
           args: {
-            zkVerifierTxn,
             payment: { sender: user, receiver: appAddress.toString(), amount: DEPOSIT_AMOUNT, staticFee: 0n },
           },
         }),
@@ -150,20 +151,33 @@ describe('TeeSender logic sig', () => {
       fee: DEFAULT_POOL_FEE,
       ownerChainAddress,
     })
-    const zkVerifierTxn = await verifierNoteTxn(verifier, publicInputs)
+    const stager = await getProoflessRelayer()
+    await stageStatement(appClient, 'spend', stager, publicInputs, { verifier })
     const ownerAuth = await signerPayment(user, appAddress)
+    const epochs = await defaultEpochs(appClient, 2)
 
-    const result = await feePayerPayment()
+    const composer = feePayerPayment()
+    composer.populateAppCallResources = false
+    const result = await composer
       .addMethodCall(
         appClient.params.spend({
           sender: tee.sender(),
           staticFee: 0n,
           note: attest(SPEND_KEY_DIGEST, publicInputs),
           args: {
-            zkVerifierTxn,
             utxoOwnerChainAddressTxn: ownerAuth,
-            rootEpochs: await defaultEpochs(appClient, 2),
+            rootEpochs: epochs,
           },
+          access: applyAccessList({
+            appClient,
+            circuit: 'spend',
+            publicInputs,
+            sender: tee,
+            stager,
+            verifierKeyDigest: SPEND_KEY_DIGEST,
+            rootEpochs: epochs,
+            currentEpoch: epochs[0],
+          }),
         }),
       )
       // The pool's fee coverage requires the TEE to send this payment itself
@@ -191,21 +205,35 @@ describe('TeeSender logic sig', () => {
       fee: DEFAULT_POOL_FEE,
       ownerChainAddress: ownerChainAddressField(user),
     })
-    const zkVerifierTxn = await verifierNoteTxn(verifier, publicInputs)
+    const stager = await getProoflessRelayer()
+    await stageStatement(appClient, 'withdraw', stager, publicInputs, { verifier })
     const ownerAuth = await signerPayment(user, appAddress)
+    const epochs = await defaultEpochs(appClient, 2)
 
-    await feePayerPayment()
+    const composer = feePayerPayment()
+    composer.populateAppCallResources = false
+    await composer
       .addMethodCall(
         appClient.params.withdraw({
           sender: tee.sender(),
           staticFee: 0n,
           note: attest(WITHDRAW_KEY_DIGEST, publicInputs),
           args: {
-            zkVerifierTxn,
             utxoOwnerChainAddressTxn: ownerAuth,
-            rootEpochs: await defaultEpochs(appClient, 2),
+            rootEpochs: epochs,
             recipient: appAddress.toString(),
           },
+          access: applyAccessList({
+            appClient,
+            circuit: 'withdraw',
+            publicInputs,
+            sender: tee,
+            stager,
+            verifierKeyDigest: WITHDRAW_KEY_DIGEST,
+            recipient: appAddress.toString(),
+            rootEpochs: epochs,
+            currentEpoch: epochs[0],
+          }),
         }),
       )
       .addPayment(feeCoverage())
@@ -219,7 +247,7 @@ describe('TeeSender logic sig', () => {
 
   it('rejects an attestation whose signature was tampered with', async () => {
     const publicInputs = depositNote({ utxoLeaf: 1_101n, depositAmount: 200_000n })
-    const zkVerifierTxn = await verifierNoteTxn(verifier, publicInputs)
+    await stageStatement(appClient, 'deposit', await getProoflessRelayer(), publicInputs, { verifier })
     const note = attest(DEPOSIT_KEY_DIGEST, publicInputs)
     note[0] ^= 0x01
 
@@ -231,7 +259,6 @@ describe('TeeSender logic sig', () => {
             staticFee: 0n,
             note,
             args: {
-              zkVerifierTxn,
               payment: { sender: user, receiver: appAddress.toString(), amount: 200_000n, staticFee: 0n },
             },
           }),
@@ -243,7 +270,7 @@ describe('TeeSender logic sig', () => {
 
   it('rejects an attestation signed by a key the logic sig does not pin', async () => {
     const publicInputs = depositNote({ utxoLeaf: 1_102n, depositAmount: 200_000n })
-    const zkVerifierTxn = await verifierNoteTxn(verifier, publicInputs)
+    await stageStatement(appClient, 'deposit', await getProoflessRelayer(), publicInputs, { verifier })
     const impostor = algosdk.generateAccount()
 
     const reason = await rejection(
@@ -254,7 +281,6 @@ describe('TeeSender logic sig', () => {
             staticFee: 0n,
             note: attest(DEPOSIT_KEY_DIGEST, publicInputs, impostor.sk),
             args: {
-              zkVerifierTxn,
               payment: { sender: user, receiver: appAddress.toString(), amount: 200_000n, staticFee: 0n },
             },
           }),
@@ -267,7 +293,7 @@ describe('TeeSender logic sig', () => {
   it('rejects public inputs the enclave did not attest to', async () => {
     const attested = depositNote({ utxoLeaf: 1_103n, depositAmount: 200_000n })
     const substituted = depositNote({ utxoLeaf: 1_104n, depositAmount: 200_000n })
-    const zkVerifierTxn = await verifierNoteTxn(verifier, substituted)
+    await stageStatement(appClient, 'deposit', await getProoflessRelayer(), substituted, { verifier })
 
     // A valid attestation, but of a different statement: the logic sig only sees
     // the digest and accepts it, and the pool is what refuses to act on inputs
@@ -280,13 +306,12 @@ describe('TeeSender logic sig', () => {
             staticFee: 0n,
             note: attest(DEPOSIT_KEY_DIGEST, attested),
             args: {
-              zkVerifierTxn,
               payment: { sender: user, receiver: appAddress.toString(), amount: 200_000n, staticFee: 0n },
             },
           }),
         )
         .execute(localnet.algod),
-    ).rejects.toThrow(/TEE attestation digest does not match the verifier's public inputs/)
+    ).rejects.toThrow(/pending statement not found/)
   })
 
   it('rejects an attestation for a circuit the method does not use', async () => {
@@ -298,30 +323,43 @@ describe('TeeSender logic sig', () => {
       fee: DEFAULT_POOL_FEE,
       ownerChainAddress: ownerChainAddressField(user),
     })
-    const zkVerifierTxn = await verifierNoteTxn(verifier, publicInputs)
+    const stager = await getProoflessRelayer()
+    await stageStatement(appClient, 'spend', stager, publicInputs, { verifier })
     const ownerAuth = await signerPayment(user, appAddress)
+    const epochs = await defaultEpochs(appClient, 2)
 
-    // `spend` is pinned to the spend circuit's verifier key, so the pool rebuilds
-    // the digest under that key and an attestation the enclave made for the
-    // deposit circuit cannot be replayed here.
+    // The attestation names the deposit circuit's digest, so there is no pending
+    // box under it. The box reference is for that digest, which lets the apply
+    // call reach the existence check instead of failing on a missing reference.
+    const composer = feePayerPayment()
+    composer.populateAppCallResources = false
     const reason = await rejection(
-      feePayerPayment()
+      composer
         .addMethodCall(
           appClient.params.spend({
             sender: tee.sender(),
             staticFee: 0n,
             note: attest(DEPOSIT_KEY_DIGEST, publicInputs),
             args: {
-              zkVerifierTxn,
               utxoOwnerChainAddressTxn: ownerAuth,
-              rootEpochs: await defaultEpochs(appClient, 2),
+              rootEpochs: epochs,
             },
+            access: applyAccessList({
+              appClient,
+              circuit: 'spend',
+              publicInputs,
+              sender: tee,
+              stager,
+              verifierKeyDigest: DEPOSIT_KEY_DIGEST,
+              rootEpochs: epochs,
+              currentEpoch: epochs[0],
+            }),
           }),
         )
         .addPayment(feeCoverage())
         .execute(localnet.algod),
     )
-    expect(reason).toMatch(/TEE attestation digest does not match the verifier's public inputs/)
+    expect(reason).toMatch(/pending statement not found/)
   })
 
   it('rejects methods the enclave cannot attest to', async () => {

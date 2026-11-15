@@ -6,7 +6,16 @@ import {
   fieldToHex,
   type Field,
 } from 'algorand-ultrahonk-sdk'
-import { POOL_TEE_METHODS, poolAllowedMethods, signTeeAttestation, type TeeSenderMethod } from '../src/tee-sender'
+import {
+  POOL_TEE_METHODS,
+  SIGNAL_COUNTS,
+  pendingBoxMbr,
+  poolAllowedMethods,
+  signTeeAttestation,
+  type PoolCircuit,
+  type TeeSenderMethod,
+} from '../src/tee-sender'
+import { poolApplyAccessList } from '../src/pool'
 import { PrivacyPoolClient } from '../generated/PrivacyPoolClient'
 import { TestPrivacyPoolClient } from '../generated/TestPrivacyPoolClient'
 
@@ -117,6 +126,21 @@ export async function getProoflessVerifier(): Promise<Account> {
   return prooflessVerifier
 }
 
+let prooflessRelayer: Account | undefined
+
+/**
+ * The funded account the proof-less suites use to stage statements.
+ *
+ * Staging is permissionless, and its MBR payment has to be a real transfer, so a
+ * stage group needs a funded sender even when the TEE sender itself has no ALGO.
+ * Successful applies refund the MBR here, so one account serves every test; the
+ * balance is only spent by stages whose apply is expected to fail.
+ */
+export async function getProoflessRelayer(): Promise<Account> {
+  prooflessRelayer ??= await localnet.generateAccount({ fund: 20_000_000n })
+  return prooflessRelayer
+}
+
 export type DeployAppOptions = {
   /** ALGO sent to the app account so it can pay box MBRs */
   funding?: bigint
@@ -193,13 +217,13 @@ export async function verifierKeys(appClient: PrivacyPoolClient): Promise<string
 export async function signerPayment(
   sender: Account,
   receiver: algosdk.Address,
-  options: { note?: Uint8Array; close?: boolean; fee?: bigint } = {},
+  options: { note?: Uint8Array; close?: boolean; fee?: bigint; amount?: bigint } = {},
 ): Promise<algosdk.TransactionWithSigner> {
   const suggestedParams = await localnet.algod.getTransactionParams().do()
   const txn = algosdk.makePaymentTxnWithSuggestedParamsFromObject({
     sender: sender.address,
     receiver,
-    amount: 0n,
+    amount: options.amount ?? 0n,
     note: options.note,
     closeRemainderTo: options.close ? receiver : undefined,
     suggestedParams: { ...suggestedParams, flatFee: true, fee: options.fee ?? 0n },
@@ -252,6 +276,110 @@ export async function verifierNoteTxn(
   })
 
   return { txn, signer: verifier.txnSigner }
+}
+
+/**
+ * The access list for a spend/withdraw apply call in the tests.
+ *
+ * Wraps the client helper with the test's default verifier-key digest.
+ */
+export function applyAccessList(params: {
+  appClient: PrivacyPoolClient
+  circuit: 'spend' | 'withdraw'
+  publicInputs: Uint8Array
+  /** The TEE sender submitting the apply call */
+  sender: AccountLike
+  stager: Account
+  verifierKeyDigest?: Uint8Array
+  recipient?: string | algosdk.Address
+  rootEpochs?: bigint[]
+  currentEpoch?: bigint
+}): algosdk.ResourceReference[] {
+  return poolApplyAccessList({
+    appId: params.appClient.appId,
+    circuit: params.circuit,
+    publicInputs: params.publicInputs,
+    teeSender: params.sender,
+    stager: params.stager,
+    verifierKeyDigest: params.verifierKeyDigest ?? TEST_VERIFIER_KEY_DIGEST,
+    recipient: params.recipient,
+    appAddress: params.appClient.appAddress,
+    rootEpochs: params.rootEpochs,
+    currentEpoch: params.currentEpoch,
+  })
+}
+
+/** The exact MBR payment a stage call needs for one pending statement */
+export async function pendingMbrPayment(
+  stager: Account,
+  appClient: PrivacyPoolClient,
+  circuit: PoolCircuit,
+): Promise<algosdk.TransactionWithSigner> {
+  return signerPayment(stager, appClient.appAddress, {
+    amount: pendingBoxMbr(SIGNAL_COUNTS[circuit]),
+  })
+}
+
+/**
+ * Submit the group-1 stage call for a proof-less statement.
+ *
+ * The verifier transaction stands in for the grouped UltraHonk verifier, and the
+ * stage call records the public inputs under the enclave digest. The stager pays
+ * the pending box MBR, which the apply group refunds.
+ */
+export async function stageStatement(
+  appClient: PrivacyPoolClient,
+  circuit: PoolCircuit,
+  stager: Account,
+  publicInputs: Uint8Array,
+  options: { verifier?: Account; feePayer?: Account } = {},
+) {
+  const zkVerifierTxn = await verifierNoteTxn(
+    options.verifier ?? (await getProoflessVerifier()),
+    publicInputs,
+  )
+  const mbrPayment = await pendingMbrPayment(stager, appClient, circuit)
+  const payer = options.feePayer ?? stager
+
+  const composer = localnet.composer().addPayment({
+    sender: payer,
+    receiver: payer.address.toString(),
+    amount: 0n,
+    feePercent: 1,
+  })
+
+  switch (circuit) {
+    case 'deposit':
+      return composer
+        .addMethodCall(
+          appClient.params.stageDeposit({
+            sender: stager,
+            staticFee: 0n,
+            args: { zkVerifierTxn, mbrPayment },
+          }),
+        )
+        .execute(localnet.algod)
+    case 'spend':
+      return composer
+        .addMethodCall(
+          appClient.params.stageSpend({
+            sender: stager,
+            staticFee: 0n,
+            args: { zkVerifierTxn, mbrPayment },
+          }),
+        )
+        .execute(localnet.algod)
+    case 'withdraw':
+      return composer
+        .addMethodCall(
+          appClient.params.stageWithdraw({
+            sender: stager,
+            staticFee: 0n,
+            args: { zkVerifierTxn, mbrPayment },
+          }),
+        )
+        .execute(localnet.algod)
+  }
 }
 
 export async function currentEpoch(appClient: PrivacyPoolClient): Promise<bigint> {
@@ -346,6 +474,10 @@ export async function spend(
     ownerChainAddress?: bigint
     ownerChainAddressSigner?: Account
     verifier?: Account
+    /** The permissionless group-1 stager; defaults to the shared funded relayer */
+    stager?: Account
+    /** The group-1 fee payer; defaults to the stager */
+    stageFeePayer?: Account
   },
 ) {
   const utxoRoots =
@@ -363,22 +495,39 @@ export async function spend(
     fee,
     ownerChainAddress,
   })
-  const zkVerifierTxn = await verifierNoteTxn(params.verifier ?? (await getProoflessVerifier()), publicInputs)
 
-  return localnet
-    .composer()
+  const stager = params.stager ?? (await getProoflessRelayer())
+  await stageStatement(appClient, 'spend', stager, publicInputs, {
+    verifier: params.verifier,
+    feePayer: params.stageFeePayer,
+  })
+
+  const composer = localnet.composer()
+  // The spend apply call carries every resource in its access list, so the
+  // composer must not try to add unnamed resources of its own.
+  composer.populateAppCallResources = false
+
+  return composer
     .addMethodCall(
       appClient.params.spend({
         sender,
         // The sender may have no ALGO; the authorization payment covers the fee.
         staticFee: 0n,
-        // The pool requires the TEE to attest to the proof's public inputs
+        // The TEE attests to the staged statement by its digest
         note: teeAttestation(publicInputs),
         args: {
-          zkVerifierTxn,
           utxoOwnerChainAddressTxn: authPayment,
           rootEpochs: epochs,
         },
+        access: applyAccessList({
+          appClient,
+          circuit: 'spend',
+          publicInputs,
+          sender,
+          stager,
+          rootEpochs: epochs,
+          currentEpoch: await currentEpoch(appClient),
+        }),
       }),
     )
     .addPayment({
@@ -400,10 +549,21 @@ export async function deposit(
     utxoLeaf: bigint
     paymentReceiver?: string
     verifier?: Account
+    /** The permissionless group-1 stager; defaults to the shared funded relayer */
+    stager?: Account
+    /** The group-1 fee payer; defaults to the stager */
+    stageFeePayer?: Account
   },
 ) {
   const publicInputs = depositNote({ utxoLeaf: params.utxoLeaf, depositAmount: params.amount })
-  const zkVerifierTxn = await verifierNoteTxn(params.verifier ?? (await getProoflessVerifier()), publicInputs)
+
+  await stageStatement(
+    appClient,
+    'deposit',
+    params.stager ?? (await getProoflessRelayer()),
+    publicInputs,
+    { verifier: params.verifier, feePayer: params.stageFeePayer },
+  )
 
   return localnet
     .composer()
@@ -418,10 +578,9 @@ export async function deposit(
       appClient.params.deposit({
         sender,
         staticFee: 0n,
-        // The pool requires the TEE to attest to the proof's public inputs
+        // The TEE attests to the staged statement by its digest
         note: teeAttestation(publicInputs),
         args: {
-          zkVerifierTxn,
           payment: {
             sender,
             receiver: params.paymentReceiver ?? appClient.appAddress.toString(),
@@ -454,6 +613,10 @@ export async function withdraw(
     amount: bigint
     ownerChainAddress?: bigint
     verifier?: Account
+    /** The permissionless group-1 stager; defaults to the shared funded relayer */
+    stager?: Account
+    /** The group-1 fee payer; defaults to the stager */
+    stageFeePayer?: Account
   },
 ) {
   const utxoRoots =
@@ -474,23 +637,41 @@ export async function withdraw(
     fee,
     ownerChainAddress,
   })
-  const zkVerifierTxn = await verifierNoteTxn(params.verifier ?? (await getProoflessVerifier()), publicInputs)
 
-  return localnet
-    .composer()
+  const stager = params.stager ?? (await getProoflessRelayer())
+  await stageStatement(appClient, 'withdraw', stager, publicInputs, {
+    verifier: params.verifier,
+    feePayer: params.stageFeePayer,
+  })
+
+  const composer = localnet.composer()
+  // The withdrawal apply call carries every resource in its access list, so the
+  // composer must not try to add unnamed resources of its own.
+  composer.populateAppCallResources = false
+
+  return composer
     .addMethodCall(
       appClient.params.withdraw({
         sender,
         // The sender may have no ALGO; the authorization payment covers the fee.
         staticFee: 0n,
-        // The pool requires the TEE to attest to the proof's public inputs
+        // The TEE attests to the staged statement by its digest
         note: teeAttestation(publicInputs),
         args: {
-          zkVerifierTxn,
           utxoOwnerChainAddressTxn: authPayment,
           rootEpochs: epochs,
           recipient: params.recipient,
         },
+        access: applyAccessList({
+          appClient,
+          circuit: 'withdraw',
+          publicInputs,
+          sender,
+          stager,
+          recipient: params.recipient,
+          rootEpochs: epochs,
+          currentEpoch: await currentEpoch(appClient),
+        }),
       }),
     )
     .addPayment({

@@ -31,17 +31,21 @@ import {
   TeeSender,
   teeAttestationDigest,
   teeAttestationNote,
+  type PoolCircuit,
 } from '../src/tee-sender'
 import {
+  applyAccessList,
   bootstrap,
   currentEpoch,
   DEFAULT_POOL_FEE,
   deployApp,
   lastRoot,
   localnet,
+  pendingMbrPayment,
   requireLocalnet,
   signerPayment,
   teeAttestation,
+  TEST_VERIFIER_KEY_DIGEST,
   verifierKeys,
   type Account,
 } from './helpers'
@@ -57,11 +61,12 @@ import {
 /**
  * A proof-backed end-to-end run of the pool.
  *
- * Every pool method takes its arguments from the verifier transaction's note, so
- * each step here submits the real verification group - HonkVerifier logic sig
- * transactions carrying the proof and its public inputs - in the same Algorand
- * group as the app call. No root, nullifier, leaf, fee, address or amount is
- * passed as an app argument.
+ * The stage methods take their arguments from the verifier transaction's note,
+ * so each step here submits the real verification group - HonkVerifier logic sig
+ * transactions carrying the proof and its public inputs - together with the
+ * stage call. The apply call then consumes the pending statement in a separate
+ * group. No root, nullifier, leaf, fee, address or amount is passed as an app
+ * argument.
  *
  * Flow: two deposits owned by A, a 2-in / 2-out spend that hands the notes to B,
  * then a 2-in / 1-out withdrawal authorized by B.
@@ -158,20 +163,87 @@ function composerWith(txns: algosdk.TransactionWithSigner[]) {
   return composer
 }
 
-async function submitDeposit(proof: Proof, depositAmount: bigint) {
-  const { txns, verifierTxn } = await verifierGroup('deposit', proof)
+/**
+ * Submit the group-1 stage call for a real UltraHonk verification group.
+ *
+ * The proof is verified on chain in this group, and the stage call records its
+ * public inputs under the enclave digest. The TEE signature and all tree/money
+ * effects are in a separate group.
+ */
+async function stageProof(
+  client: TestPrivacyPoolClient,
+  circuit: keyof typeof circuits,
+  proof: Proof,
+  stager: Account,
+): Promise<algosdk.TransactionWithSigner> {
+  const { txns, verifierTxn } = await verifierGroup(circuit, proof)
+  const poolCircuit: PoolCircuit = circuit === 'spend_2x2' ? 'spend' : circuit
+  const mbrPayment = await pendingMbrPayment(stager, client, poolCircuit)
+  const composer = composerWith(txns)
 
-  // The app call pays the group's fees: the verifier and donor logic sigs have
-  // no balance, and the deposit payment is a static transfer.
-  return composerWith(txns)
+  switch (poolCircuit) {
+    case 'deposit':
+      await composer
+        .addMethodCall(
+          client.params.stageDeposit({
+            sender: stager,
+            staticFee: 0n,
+            args: { zkVerifierTxn: verifierTxn, mbrPayment },
+          }),
+        )
+        .execute(localnet.algod)
+      break
+    case 'spend':
+      await composer
+        .addMethodCall(
+          client.params.stageSpend({
+            sender: stager,
+            staticFee: 0n,
+            args: { zkVerifierTxn: verifierTxn, mbrPayment },
+          }),
+        )
+        .execute(localnet.algod)
+      break
+    case 'withdraw':
+      await composer
+        .addMethodCall(
+          client.params.stageWithdraw({
+            sender: stager,
+            staticFee: 0n,
+            args: { zkVerifierTxn: verifierTxn, mbrPayment },
+          }),
+        )
+        .execute(localnet.algod)
+      break
+  }
+
+  return verifierTxn
+}
+
+/** A group-2 apply composer with its own fee payer, since the verifier group is gone */
+function applyComposer(populateResources = true) {
+  const composer = localnet.composer().addPayment({
+    sender: feePayer,
+    receiver: feePayer.address.toString(),
+    amount: 0n,
+    feePercent: 1,
+  })
+  // Spend/withdraw apply calls carry every resource in their access list.
+  composer.populateAppCallResources = populateResources
+  return composer
+}
+
+async function submitDeposit(proof: Proof, depositAmount: bigint) {
+  const verifierTxn = await stageProof(appClient, 'deposit', proof, feePayer)
+
+  return applyComposer()
     .addMethodCall(
       appClient.params.deposit({
         sender: tee,
         staticFee: 0n,
-        // The pool requires the TEE to attest to the proof's public inputs
+        // The TEE attests to the staged statement by its digest
         note: teeAttestation(verifierTxn.txn.note),
         args: {
-          zkVerifierTxn: verifierTxn,
           payment: {
             sender: userA,
             receiver: appAddress.toString(),
@@ -321,22 +393,31 @@ describe('proof-backed pool flows', () => {
   it(
     'spends both notes into two notes owned by a second user',
     async () => {
-      const { txns, verifierTxn } = await verifierGroup('spend_2x2', spendProof)
+      const verifierTxn = await stageProof(appClient, 'spend_2x2', spendProof, feePayer)
       const ownerAuth = await signerPayment(userA, appAddress, { close: true })
       const epochs = [await currentEpoch(appClient), await currentEpoch(appClient)]
 
-      await composerWith(txns)
+      await applyComposer(false)
         .addMethodCall(
           appClient.params.spend({
             sender: tee,
             staticFee: 0n,
-            // The pool requires the TEE to attest to the proof's public inputs
+            // The TEE attests to the staged statement by its digest
             note: teeAttestation(verifierTxn.txn.note),
             args: {
-              zkVerifierTxn: verifierTxn,
               utxoOwnerChainAddressTxn: ownerAuth,
               rootEpochs: epochs,
             },
+            access: applyAccessList({
+              appClient,
+              circuit: 'spend',
+              publicInputs: spendProof.publicInputs,
+              sender: tee,
+              stager: feePayer,
+              verifierKeyDigest: TEST_VERIFIER_KEY_DIGEST,
+              rootEpochs: epochs,
+              currentEpoch: epochs[0],
+            }),
           }),
         )
         .addPayment({
@@ -363,23 +444,33 @@ describe('proof-backed pool flows', () => {
   it(
     'withdraws to a public recipient, authorized by the note owner',
     async () => {
-      const { txns, verifierTxn } = await verifierGroup('withdraw', withdrawProof)
+      const verifierTxn = await stageProof(appClient, 'withdraw', withdrawProof, feePayer)
       const ownerAuth = await signerPayment(userB, appAddress)
       const epochs = [await currentEpoch(appClient), await currentEpoch(appClient)]
 
-      await composerWith(txns)
+      await applyComposer(false)
         .addMethodCall(
           appClient.params.withdraw({
             sender: tee,
             staticFee: 0n,
-            // The pool requires the TEE to attest to the proof's public inputs
+            // The TEE attests to the staged statement by its digest
             note: teeAttestation(verifierTxn.txn.note),
             args: {
-              zkVerifierTxn: verifierTxn,
               utxoOwnerChainAddressTxn: ownerAuth,
               rootEpochs: epochs,
               recipient: recipient.address.toString(),
             },
+            access: applyAccessList({
+              appClient,
+              circuit: 'withdraw',
+              publicInputs: withdrawProof.publicInputs,
+              sender: tee,
+              stager: feePayer,
+              verifierKeyDigest: TEST_VERIFIER_KEY_DIGEST,
+              recipient: recipient.address.toString(),
+              rootEpochs: epochs,
+              currentEpoch: epochs[0],
+            }),
           }),
         )
         .addPayment({
@@ -404,33 +495,19 @@ describe('proof-backed pool flows', () => {
     'rejects a valid proof grouped with an unauthorized verifier',
     async () => {
       const { txns } = await verifierGroup('spend_2x2', spendProof)
-      const ownerAuth = await signerPayment(userA, appAddress)
       // A plain account payment is not a verifier transaction
       const notAVerifier = await signerPayment(feePayer, appAddress)
-      const epochs = [await currentEpoch(appClient), await currentEpoch(appClient)]
+      const mbrPayment = await pendingMbrPayment(feePayer, appClient, 'spend')
 
       await expect(
         composerWith(txns)
           .addMethodCall(
-            appClient.params.spend({
-              sender: tee,
+            appClient.params.stageSpend({
+              sender: feePayer,
               staticFee: 0n,
-              // The pool requires the TEE to attest to the proof's public inputs
-              note: teeAttestation(notAVerifier.txn.note),
-              args: {
-                zkVerifierTxn: notAVerifier,
-                utxoOwnerChainAddressTxn: ownerAuth,
-                rootEpochs: epochs,
-              },
+              args: { zkVerifierTxn: notAVerifier, mbrPayment },
             }),
           )
-          .addPayment({
-            sender: tee,
-            receiver: appAddress.toString(),
-            amount: 0n,
-            closeRemainderTo: appAddress.toString(),
-            staticFee: 0n,
-          })
           .execute(localnet.algod),
       ).rejects.toThrow(/verifier txn must be sent from an authorized verifier/)
     },
@@ -441,31 +518,17 @@ describe('proof-backed pool flows', () => {
     'rejects a deposit proof note presented to the spend method',
     async () => {
       const { txns, verifierTxn } = await verifierGroup('deposit', depositA1Proof)
-      const ownerAuth = await signerPayment(userA, appAddress)
-      const epochs = [await currentEpoch(appClient), await currentEpoch(appClient)]
+      const mbrPayment = await pendingMbrPayment(feePayer, appClient, 'spend')
 
       await expect(
         composerWith(txns)
           .addMethodCall(
-            appClient.params.spend({
-              sender: tee,
+            appClient.params.stageSpend({
+              sender: feePayer,
               staticFee: 0n,
-              // The pool requires the TEE to attest to the proof's public inputs
-              note: teeAttestation(verifierTxn.txn.note),
-              args: {
-              zkVerifierTxn: verifierTxn,
-              utxoOwnerChainAddressTxn: ownerAuth,
-              rootEpochs: epochs,
-            },
+              args: { zkVerifierTxn: verifierTxn, mbrPayment },
             }),
           )
-          .addPayment({
-            sender: tee,
-            receiver: appAddress.toString(),
-            amount: 0n,
-            closeRemainderTo: appAddress.toString(),
-            staticFee: 0n,
-          })
           .execute(localnet.algod),
       ).rejects.toThrow(/unexpected public input count/)
     },
@@ -475,23 +538,32 @@ describe('proof-backed pool flows', () => {
   it(
     'rejects replaying an already spent note',
     async () => {
-      const { txns, verifierTxn } = await verifierGroup('spend_2x2', spendProof)
+      const verifierTxn = await stageProof(appClient, 'spend_2x2', spendProof, feePayer)
       const ownerAuth = await signerPayment(userA, appAddress)
       const epochs = [await currentEpoch(appClient), await currentEpoch(appClient)]
 
       await expect(
-        composerWith(txns)
+        applyComposer(false)
           .addMethodCall(
             appClient.params.spend({
               sender: tee,
               staticFee: 0n,
-              // The pool requires the TEE to attest to the proof's public inputs
+              // The TEE attests to the staged statement by its digest
               note: teeAttestation(verifierTxn.txn.note),
               args: {
-              zkVerifierTxn: verifierTxn,
-              utxoOwnerChainAddressTxn: ownerAuth,
-              rootEpochs: epochs,
-            },
+                utxoOwnerChainAddressTxn: ownerAuth,
+                rootEpochs: epochs,
+              },
+              access: applyAccessList({
+                appClient,
+                circuit: 'spend',
+                publicInputs: spendProof.publicInputs,
+                sender: tee,
+                stager: feePayer,
+                verifierKeyDigest: TEST_VERIFIER_KEY_DIGEST,
+                rootEpochs: epochs,
+                currentEpoch: epochs[0],
+              }),
             }),
           )
           .addPayment({
@@ -510,25 +582,35 @@ describe('proof-backed pool flows', () => {
   it(
     'rejects a withdrawal whose recipient does not match the proof',
     async () => {
-      const { txns, verifierTxn } = await verifierGroup('withdraw', withdrawProof)
+      const verifierTxn = await stageProof(appClient, 'withdraw', withdrawProof, feePayer)
       const ownerAuth = await signerPayment(userB, appAddress)
       const elsewhere = await localnet.generateAccount({ fund: 0n })
       const epochs = [await currentEpoch(appClient), await currentEpoch(appClient)]
 
       await expect(
-        composerWith(txns)
+        applyComposer(false)
           .addMethodCall(
             appClient.params.withdraw({
               sender: tee,
               staticFee: 0n,
-              // The pool requires the TEE to attest to the proof's public inputs
+              // The TEE attests to the staged statement by its digest
               note: teeAttestation(verifierTxn.txn.note),
               args: {
-                zkVerifierTxn: verifierTxn,
                 utxoOwnerChainAddressTxn: ownerAuth,
                 rootEpochs: epochs,
                 recipient: elsewhere.address.toString(),
               },
+              access: applyAccessList({
+                appClient,
+                circuit: 'withdraw',
+                publicInputs: withdrawProof.publicInputs,
+                sender: tee,
+                stager: feePayer,
+                verifierKeyDigest: TEST_VERIFIER_KEY_DIGEST,
+                recipient: elsewhere.address.toString(),
+                rootEpochs: epochs,
+                currentEpoch: epochs[0],
+              }),
             }),
           )
           .addPayment({
@@ -674,16 +756,15 @@ describe.skipIf(!sgxToolchainAvailable())('TEE attestation over the sgx-app sock
   it(
     'deposits a record the enclave verified and signed',
     async () => {
-      const { txns, verifierTxn } = await verifierGroup('deposit', attestedProof)
+      await stageProof(attestedApp, 'deposit', attestedProof, feePayer)
 
-      await composerWith(txns)
+      await applyComposer()
         .addMethodCall(
           attestedApp.params.deposit({
             sender: tee.sender(),
             staticFee: 0n,
             note: attestationNote,
             args: {
-              zkVerifierTxn: verifierTxn,
               payment: {
                 sender: depositor,
                 receiver: attestedAppAddress.toString(),
@@ -710,17 +791,16 @@ describe.skipIf(!sgxToolchainAvailable())('TEE attestation over the sgx-app sock
       // The same enclave signature, presented with another proven deposit: the
       // logic sig accepts it and the pool refuses to act on public inputs the
       // enclave never signed.
-      const { txns, verifierTxn } = await verifierGroup('deposit', depositA1Proof)
+      await stageProof(attestedApp, 'deposit', depositA1Proof, feePayer)
 
       await expect(
-        composerWith(txns)
+        applyComposer()
           .addMethodCall(
             attestedApp.params.deposit({
               sender: tee.sender(),
               staticFee: 0n,
               note: attestationNote,
               args: {
-                zkVerifierTxn: verifierTxn,
                 payment: {
                   sender: depositor,
                   receiver: attestedAppAddress.toString(),
@@ -731,7 +811,7 @@ describe.skipIf(!sgxToolchainAvailable())('TEE attestation over the sgx-app sock
             }),
           )
           .execute(localnet.algod),
-      ).rejects.toThrow(/TEE attestation digest does not match the verifier's public inputs/)
+      ).rejects.toThrow(/pending statement not found/)
     },
     TEST_TIMEOUT,
   )

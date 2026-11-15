@@ -34,11 +34,13 @@ Bob's client now sends his ProveKit proof to the TEE service. This does NOT requ
 
 #### Step Four: Call Algorand Contracts
 
-Now with the local ultrahonk proof and TEE-attestation of the ProveKit verification, Bob's client can call the contracts. There are three contracts involved:
+Now with the local ultrahonk proof and TEE-attestation of the ProveKit verification, Bob's client can call the contracts in two groups. There are three contracts involved:
 
-- TEE signature verifies lsig: Verifies the signature from the TEE to ensure the ProveKit proof verifies
-- Ultrahonk verifier lsig: Verifies the ultrahonk proof
-- Pool app: Ensures the above lsigs were called and the utxos haven't already been spent. Adds new UTXOs to the tree and updates the root.
+- Ultrahonk verifier lsig: Verifies the ultrahonk proof in the first group.
+- Pool app: In the first group it stages the proof's public inputs under the attestation digest; in the second group it consumes that pending statement, matches it to the TEE-attested digest, ensures the utxos haven't already been spent, adds new UTXOs to the tree and updates the root.
+- TEE signature verifies lsig: In the second group, verifies the signature from the TEE over the attestation digest.
+
+The first group is permissionless: anyone can submit the proof and pay the pending-box MBR. The second group is authorized by the TEE sender and refunds that MBR when it applies the statement. This keeps proof verification, TEE attestation and tree updates independent without changing the public inputs or the circuits.
 
 ### Sequence Diagram
 
@@ -60,8 +62,10 @@ sequenceDiagram
     Client->>TEE: ProveKit Proof
     Note over TEE: ProveKit verification
     TEE->>Client: ML-DSA65 + Ed25519 signature<br>Attests that the proof verifies
-    Client->>Contracts: App call w/ lsigs
-    Note over Contracts: Verifies TEE signature<br>Verifies ultrahonk proof<br>Progresses pool state
+    Client->>Contracts: Group 1: ultrahonk verifier + stage call
+    Note over Contracts: Verifies ultrahonk proof<br>Stages public inputs by attestation digest
+    Client->>Contracts: Group 2: TEE signature lsig + apply call
+    Note over Contracts: Verifies TEE signature<br>Consumes staged statement<br>Progresses pool state
 ```
 
 ### Key Components

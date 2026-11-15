@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   encodeTeeAttestationMessage,
   ED25519_SIGNATURE_SIZE,
+  POOL_STAGE_METHODS,
   POOL_TEE_METHODS,
   poolAllowedMethods,
   TEE_ATTESTATION_DOMAIN,
@@ -94,8 +95,17 @@ describe('TEE attestation encoding', () => {
 
     const allowed = poolAllowedMethods(methods)
 
+    // Each circuit contributes its stage selector and its apply selector, both
+    // pinned to that circuit's verifier-key digest.
     expect(Buffer.from(allowed).toString('hex')).toBe(
-      'c8e5f4f3' + 'd0'.repeat(32) + '9fd61e49' + '51'.repeat(32),
+      '65940475' +
+        'd0'.repeat(32) +
+        '3625e4eb' +
+        'd0'.repeat(32) +
+        'ac02da77' +
+        '51'.repeat(32) +
+        'e9ce8aa9' +
+        '51'.repeat(32),
     )
     expect(() =>
       poolAllowedMethods([{ signature: POOL_TEE_METHODS.deposit, verifierKeyDigest: new Uint8Array(31) }]),
@@ -113,9 +123,24 @@ describe('TEE attestation encoding', () => {
         ]),
       ),
     ).toEqual({
-      deposit: 'c8e5f4f3',
-      spend: '9fd61e49',
-      withdraw: '6b3c87d9',
+      deposit: '3625e4eb',
+      spend: 'e9ce8aa9',
+      withdraw: 'c7fcfc08',
+    })
+  })
+
+  it('pins each apply method to a stage method for the same circuit', () => {
+    expect(
+      Object.fromEntries(
+        Object.entries(POOL_STAGE_METHODS).map(([name, signature]) => [
+          name,
+          Buffer.from(ABIMethod.fromSignature(signature).getSelector()).toString('hex'),
+        ]),
+      ),
+    ).toEqual({
+      deposit: '65940475',
+      spend: 'ac02da77',
+      withdraw: '23158b7f',
     })
   })
 })

@@ -112,6 +112,14 @@ payer. Add your application calls to `group`, then execute or simulate it. A
 rejected proof is a failed group execution; use `rejectionReason` to tell a
 verifier assert from an infrastructure failure.
 
+For the privacy pool, this group is only the verify-and-stage half: add the
+pool's `stageDeposit`, `stageSpend` or `stageWithdraw` call to it. The
+TEE-attested `deposit`, `spend` or `withdraw` apply call is submitted in a
+separate group. Spend and withdrawal apply calls touch more resources than the
+legacy eight-reference limit allows, so they use an AVM access list and the
+composer must have `populateAppCallResources = false`; see the pool contract
+section in the repository's `DEV_README.md` for the resource list.
+
 The SDK validates the verification key's layout and that the public inputs have
 the length the key declares, and throws `VerificationKeyMismatchError` or
 `PublicInputsLengthError` otherwise.
@@ -141,7 +149,8 @@ import {
   `PoolTree` mirror of the contract's leaf list. The `build*Inputs` helpers turn
   notes and a tree into the typed circuit inputs, and
   `encodePublicInputs`/`decodePublicInputs` read and write the 32-byte field
-  element layout the contract parses out of the verifier transaction's note.
+  element layout the pool's stage call reads out of the verifier transaction's
+  note.
 
 ## Compatibility
 

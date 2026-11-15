@@ -36,9 +36,9 @@ import { TEE_SENDER_TEAL } from '../generated/TeeSenderTeal'
  * The `TeeSender` logic sig (see `contracts/tee_sender.algo.ts`) checks the
  * signature over the digest - it never sees the public inputs - so its address
  * can be handed to `PrivacyPool.bootstrap` as the authorized TEE sender.
- * `PrivacyPool` then rebuilds the message from the grouped verifier transaction's
- * public inputs and its own pinned verifier-key digests, hashes it, and refuses
- * the call unless that digest matches the note.
+ * `PrivacyPool` then rebuilds the message from the staged public inputs in the
+ * pending box keyed by that digest, hashes it under its own pinned
+ * verifier-key digest, and refuses the call unless it matches the note.
  */
 
 /** The domain tag the enclave prefixes to every statement it signs (`sgx-app/src/provekit.rs::MESSAGE_DOMAIN`) */
@@ -57,19 +57,62 @@ export const FIELD_ELEMENT_SIZE = 32
 export const VERIFIER_KEY_DIGEST_SIZE = 32
 
 /**
- * ARC-4 signatures of the pool methods a TEE may authorize.
+ * ARC-4 signatures of the group-2 apply methods a TEE may authorize.
  *
  * The enclave only signs statements, not method calls, so each method is pinned
  * to the verifier-key digest of the circuit it expects: the logic sig only
  * allows these selectors, and the pool only accepts a digest computed under the
- * matching key. Methods without a statement - `bootstrap` - are not listed and
- * can never be called from the logic sig.
+ * matching key. Methods without a statement - `bootstrap`, `sealEpoch` - are not
+ * listed and can never be called from the logic sig.
  */
 export const POOL_TEE_METHODS = {
-  deposit: 'deposit(txn,pay)void',
-  spend: 'spend(txn,txn,uint64[])void',
-  withdraw: 'withdraw(txn,txn,uint64[],address)void',
+  deposit: 'deposit(pay)void',
+  spend: 'spend(txn,uint64[])void',
+  withdraw: 'withdraw(txn,uint64[],address)void',
 } as const
+
+/**
+ * ARC-4 signatures of the group-1 stage methods.
+ *
+ * Staging is permissionless and does not need a TEE signature, so these
+ * selectors are not compiled into the logic sig. The pool still pins each one to
+ * the same verifier-key digest as its apply method, because `stage*` computes
+ * the digest the enclave will sign.
+ */
+export const POOL_STAGE_METHODS = {
+  deposit: 'stageDeposit(txn,pay)void',
+  spend: 'stageSpend(txn,pay)void',
+  withdraw: 'stageWithdraw(txn,pay)void',
+} as const
+
+/** A pool circuit, keyed the same way as `POOL_TEE_METHODS` */
+export type PoolCircuit = keyof typeof POOL_TEE_METHODS
+
+/** The public-input count of each pool circuit, as the contract pins it */
+export const SIGNAL_COUNTS: Record<PoolCircuit, number> = {
+  deposit: 2,
+  spend: 8,
+  withdraw: 12,
+}
+
+/** The pending box-name prefix and value layout, mirroring `privacy_pool.algo.ts` */
+const PENDING_BOX_PREFIX_SIZE = 1
+const PENDING_BOX_DIGEST_SIZE = 32
+const PENDING_BOX_ACTION_SIZE = 1
+const PENDING_BOX_STAGER_SIZE = 32
+
+/**
+ * The MBR of one pending statement box: `2500 + 400 * (name length + value length)`.
+ *
+ * A pending box is named `"p" || digest` and holds
+ * `[1 byte action][32 byte stager][public inputs]`. Its stager pays this amount
+ * with the stage call and receives it back when the apply call deletes the box.
+ */
+export function pendingBoxMbr(signalCount: number): bigint {
+  const nameLength = PENDING_BOX_PREFIX_SIZE + PENDING_BOX_DIGEST_SIZE
+  const valueLength = PENDING_BOX_ACTION_SIZE + PENDING_BOX_STAGER_SIZE + signalCount * FIELD_ELEMENT_SIZE
+  return 2500n + 400n * BigInt(nameLength + valueLength)
+}
 
 /** The message whose SHA-512/256 digest the enclave signs after verifying a proof */
 export function encodeTeeAttestationMessage(options: {
@@ -123,25 +166,52 @@ export function teeAttestationNote(options: { signature: Uint8Array; digest: Uin
 
 /**
  * The `ALLOWED_METHODS` template variable of `PrivacyPool`:
- * `(4 byte selector || sha256(verifier key))` per method the enclave may
- * authorize.
+ * `(4 byte selector || sha256(verifier key))` per method the pool may handle.
  *
- * The pool uses this to rebuild the attested statement for the method being
- * called, so its digest matches what the enclave signed.
+ * Each circuit contributes two entries: its stage selector, which computes the
+ * digest the enclave signs, and its apply selector, which rebuilds that digest
+ * from the pending box. The pool uses both to pin each method to a circuit. The
+ * logic sig still compiles in only the apply selectors, because the TEE never
+ * submits a stage call.
  */
 export function poolAllowedMethods(methods: TeeSenderMethod[]): Uint8Array {
-  const allowed = new Uint8Array(methods.length * (4 + VERIFIER_KEY_DIGEST_SIZE))
-  methods.forEach((method, index) => {
-    const offset = index * (4 + VERIFIER_KEY_DIGEST_SIZE)
+  const entries: Array<{ selector: Uint8Array; verifierKeyDigest: Uint8Array }> = []
+
+  for (const method of methods) {
     if (method.verifierKeyDigest.length !== VERIFIER_KEY_DIGEST_SIZE) {
       throw new RangeError(
         `verifier key digest must be ${VERIFIER_KEY_DIGEST_SIZE} bytes, got ${method.verifierKeyDigest.length}`,
       )
     }
-    allowed.set(ABIMethod.fromSignature(method.signature).getSelector(), offset)
-    allowed.set(method.verifierKeyDigest, offset + 4)
+
+    const stageSignature = stageSignatureFor(method.signature)
+    if (stageSignature !== undefined) {
+      entries.push({
+        selector: ABIMethod.fromSignature(stageSignature).getSelector(),
+        verifierKeyDigest: method.verifierKeyDigest,
+      })
+    }
+    entries.push({
+      selector: ABIMethod.fromSignature(method.signature).getSelector(),
+      verifierKeyDigest: method.verifierKeyDigest,
+    })
+  }
+
+  const allowed = new Uint8Array(entries.length * (4 + VERIFIER_KEY_DIGEST_SIZE))
+  entries.forEach((entry, index) => {
+    const offset = index * (4 + VERIFIER_KEY_DIGEST_SIZE)
+    allowed.set(entry.selector, offset)
+    allowed.set(entry.verifierKeyDigest, offset + 4)
   })
   return allowed
+}
+
+/** The stage method paired with an apply signature, if it is one of the known circuits */
+function stageSignatureFor(applySignature: string): string | undefined {
+  for (const circuit of Object.keys(POOL_TEE_METHODS) as PoolCircuit[]) {
+    if (POOL_TEE_METHODS[circuit] === applySignature) return POOL_STAGE_METHODS[circuit]
+  }
+  return undefined
 }
 
 /** The PKCS#8 wrapper around a raw Ed25519 seed */
@@ -187,9 +257,9 @@ export function signTeeAttestation(options: {
   return teeAttestationNote({ signature: signEd25519(digest, options.secretKey), digest })
 }
 
-/** A pool method the enclave may authorize */
+/** A group-2 pool method the enclave may authorize */
 export type TeeSenderMethod = {
-  /** The method's ARC-4 signature, such as `spend(txn,txn,uint64[])void` */
+  /** The method's ARC-4 signature, such as `spend(txn,uint64[])void` */
   signature: string
   /** `sha256` of the ProveKit verifier key of the circuit the method expects */
   verifierKeyDigest: Uint8Array
@@ -199,9 +269,10 @@ export type CompileTeeSenderOptions = {
   /** The enclave's Ed25519 public key */
   ed25519PublicKey: Uint8Array
   /**
-   * The pool methods the enclave may authorize. Only their selectors are compiled
-   * into the logic sig; the verifier-key digests go into the pool's
-   * `ALLOWED_METHODS` template variable (see `poolAllowedMethods`).
+   * The group-2 apply methods the enclave may authorize. Only their selectors are
+   * compiled into the logic sig; the verifier-key digests - and the matching
+   * stage selectors - go into the pool's `ALLOWED_METHODS` template variable (see
+   * `poolAllowedMethods`).
    */
   methods: TeeSenderMethod[]
   /** The `PrivacyPool` application id */

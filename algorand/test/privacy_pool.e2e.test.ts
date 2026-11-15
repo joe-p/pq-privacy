@@ -1,10 +1,12 @@
 import { beforeAll, describe, expect, it } from "vitest";
+import { SIGNAL_COUNTS, pendingBoxMbr } from "../src/tee-sender";
 import {
   bootstrap,
   currentEpoch,
   deployApp,
   deposit,
   depositNote,
+  getProoflessRelayer,
   getProoflessVerifier,
   lastRoot,
   localnet,
@@ -12,7 +14,10 @@ import {
   requireLocalnet,
   sealEpoch,
   senderKeys,
+  signerPayment,
   spend,
+  stageStatement,
+  teeAttestation,
   verifierNoteTxn,
   withdraw,
 } from "./helpers";
@@ -484,15 +489,17 @@ describe("PrivacyPool e2e", () => {
     expect((await appClient.state.keys.utxoState()).treeIndex).toBe(1n);
     expect(await lastRoot(appClient)).not.toBe(beforeRoot);
 
+    // Staging is permissionless, but applying is not: the pool only accepts the
+    // configured TEE sender, which is what makes the attestation meaningful.
     const other = await localnet.generateAccount({ fund: 1_000_000n });
+    const publicInputs = depositNote({ utxoLeaf: 62n, depositAmount: 100n });
+    await stageStatement(appClient, "deposit", await getProoflessRelayer(), publicInputs);
+
     await expect(
       appClient.call.deposit({
         sender: other,
+        note: teeAttestation(publicInputs),
         args: {
-          zkVerifierTxn: await verifierNoteTxn(
-            await getProoflessVerifier(),
-            depositNote({ utxoLeaf: 62n, depositAmount: 100n }),
-          ),
           payment: {
             sender: other,
             receiver: appClient.appAddress,
@@ -501,6 +508,53 @@ describe("PrivacyPool e2e", () => {
         },
       }),
     ).rejects.toThrow(/txn must be sent from authorized sender/);
+  });
+
+  it("rejects staging the same statement twice", async () => {
+    const { appClient, creator, sender } = await deployApp();
+    await bootstrap(appClient, creator, [sender]);
+
+    const publicInputs = depositNote({ utxoLeaf: 900n, depositAmount: 100n });
+    const stager = await getProoflessRelayer();
+    await stageStatement(appClient, "deposit", stager, publicInputs);
+
+    await expect(
+      stageStatement(appClient, "deposit", stager, publicInputs),
+    ).rejects.toThrow(/statement is already pending/);
+  });
+
+  it("rejects a stage payment that does not fund the pending box", async () => {
+    const { appClient, creator, sender } = await deployApp();
+    await bootstrap(appClient, creator, [sender]);
+
+    const stager = await getProoflessRelayer();
+    const publicInputs = depositNote({ utxoLeaf: 901n, depositAmount: 100n });
+    const zkVerifierTxn = await verifierNoteTxn(
+      await getProoflessVerifier(),
+      publicInputs,
+    );
+    const shortPayment = await signerPayment(stager, appClient.appAddress, {
+      amount: pendingBoxMbr(SIGNAL_COUNTS.deposit) - 1n,
+    });
+
+    await expect(
+      localnet
+        .composer()
+        .addPayment({
+          sender: stager,
+          receiver: stager.address.toString(),
+          amount: 0n,
+          feePercent: 1,
+        })
+        .addMethodCall(
+          appClient.params.stageDeposit({
+            sender: stager,
+            staticFee: 0n,
+            args: { zkVerifierTxn, mbrPayment: shortPayment },
+          }),
+        )
+        .execute(localnet.algod),
+    ).rejects.toThrow(/pending box MBR payment must match the box cost/);
   });
 
   it("rejects a zero-value deposit", async () => {
