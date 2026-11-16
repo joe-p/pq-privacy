@@ -54,8 +54,9 @@ sequenceDiagram
     end
     Alice->Bob: Established communication channel<br>Off-chain for cost and simplicity (signal, matrix, etc.)<br>On-chain for fully non-interactive
     Bob->>Alice: Shares the following with Alice:<br>Public spend key: re-randomizable signing key<br>Public view key: PQ KEM<br>HASH(owner_secret_preimage)
+    Note over Alice: Interacts with chain (this flow) to create UTXOs for Bob
     Alice->>Bob: utxo secrets encrypted for Bob's view key
-    Bob->>Client: utxo secrets<br>stealth (derived from spend key) signature<br>owner_secret_preimage
+    Bob->>Client: utxo secrets<br>signature from stealth key (derived from spend key)<br>owner_secret_preimage
     Note over Client: ZK proofs of UTXO spends via ProveKit (PQ) + Ultrahonk (ECC)<br>Secrets never leave local device
     loop Enclave proof verification
         Client->>TEEs: ProveKit Proof
