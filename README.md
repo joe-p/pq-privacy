@@ -52,7 +52,7 @@ sequenceDiagram
     loop chain follower
         Client-->Contracts: Construct utxo merkle tree
     end
-    Alice->Bob: Established communication channel<br>Off-chain for cost and simplicity(signal, matrix, etc.)<br>On-chain for fully non-interactive
+    Alice->Bob: Established communication channel<br>Off-chain for cost and simplicity (signal, matrix, etc.)<br>On-chain for fully non-interactive
     Bob->>Alice: Shares the following with Alice:<br>Public spend key<br>Public view key<br>HASH(owner_secret_preimage)
     Alice->>Bob: Encrypted utxo secrets<br>HPKE with PQ KEM (Bob's view key)
     Bob->>Client: utxo secrets<br>stealth key signature<br>owner_secret_preimage
