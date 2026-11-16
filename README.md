@@ -47,24 +47,23 @@ sequenceDiagram
     actor Bob
     participant Client as Bob's Local Device
     participant Contracts@{ "type" : "collections" }
-    participant TEEs@{ "type" : "collections" } as N-of-M TEE quorum
-    Note over TEEs: Each generates a PQ ML-DSA65 + Ed25519 keypair<br>M verifiers and threshold N are fixed at bootstrap
+    participant TEEs@{ "type" : "collections" } as N-of-M enclave quorum
+    Note over TEEs: Each generates a PQ hybrid keypair<br>Scheme(s) must be verifiable by AVM
     loop chain follower
         Client-->Contracts: Construct utxo merkle tree
     end
     Alice->Bob: Established communication channel<br>Off-chain for cost and simplicity (signal, matrix, etc.)<br>On-chain for fully non-interactive
-    Bob->>Alice: Shares the following with Alice:<br>Public spend key<br>Public view key<br>HASH(owner_secret_preimage)
-    Alice->>Bob: Encrypted utxo secrets<br>HPKE with PQ KEM (Bob's view key)
-    Bob->>Client: utxo secrets<br>stealth key signature<br>owner_secret_preimage
+    Bob->>Alice: Shares the following with Alice:<br>Public spend key: re-randomizable signing key<br>Public view key: PQ KEM<br>HASH(owner_secret_preimage)
+    Alice->>Bob: utxo secrets encrypted for Bob's view key
+    Bob->>Client: utxo secrets<br>stealth (derived from spend key) signature<br>owner_secret_preimage
     Note over Client: ZK proofs of UTXO spends via ProveKit (PQ) + Ultrahonk (ECC)<br>Secrets never leave local device
-    loop TEE verification
+    loop Enclave proof verification
         Client->>TEEs: ProveKit Proof
-        Note over TEEs: ProveKit verification
-        TEEs->>Client: ML-DSA65 + Ed25519 signatures<br>Attest that the proof verifies
+        TEEs->>Client: Signature(s) that attests to proof verification
     end
     Client->>Contracts: ultrahonk verifier + stage call
-    loop TEE signature verification
-        Client->>Contracts: TEE signature lsigs + one attest call per TEE
+    loop Enclave signature verification
+        Client->>Contracts: enclave signature lsigs + one attest call per enclave
     end
     Note over Contracts: Once threshold is met state progresses
 ```
