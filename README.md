@@ -105,7 +105,7 @@ If ECC is broken, stealth addresses are largely still safe because they are not 
 Stealth addresses are possible with any scheme that allows key rerandomization. Right now there are two primary groups of PQ schemes that enable re-randomization.
 
 - Dilithium (ML-DSA) variants that enable key rerandomization
-- Isogeny-based (i.e. SQISign and PRIMS) variants that enable key rerandomization
+- Isogeny-based (i.e. SQISign and PRISM) variants that enable key rerandomization
 
 These schemes, however, are not quite ready for production use today. A good summary of the blockers for Dilithium-based schemes [from blockstream](https://blog.blockstream.com/lattice-signatures-for-bitcoin):
 
