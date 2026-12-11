@@ -53,7 +53,7 @@ sequenceDiagram
         Client-->Contracts: Construct utxo merkle tree
     end
     Alice->Bob: Established communication channel<br>Off-chain for cost and simplicity (signal, matrix, etc.)<br>On-chain for fully non-interactive
-    Bob->>Alice: Shares the following with Alice:<br>Public spend key: re-randomizable signing key<br>Public view key: PQ KEM<br>HASH(owner_secret_preimage)
+    Bob->>Alice: Shares the following with Alice:<br>Public spend key: signing key capable of unlinkable re-randomization<br>Public view key: PQ KEM<br>HASH(owner_secret_preimage)
     Note over Alice: Interacts with chain (this flow) to create UTXOs for Bob
     Alice->>Bob: utxo secrets encrypted for Bob's view key
     Bob->>Client: utxo secrets<br>signature from stealth key (derived from spend key)<br>owner_secret_preimage
