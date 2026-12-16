@@ -1,0 +1,5 @@
+# `cargo run --target x86_64-fortanix-unknown-sgx` converts the ELF into an SGX
+# enclave (using `[package.metadata.fortanix-sgx]`) and launches it. Install the
+# runner with `cargo install fortanix-sgx-tools`.
+[target.x86_64-fortanix-unknown-sgx]
+runner = "ftxsgx-runner-cargo"

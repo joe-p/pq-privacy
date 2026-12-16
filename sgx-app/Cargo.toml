@@ -28,3 +28,18 @@ getrandom = "0.2"
 
 [dev-dependencies]
 proving = { path = "../proving" }
+
+# Enclave layout for Fortanix EDP, read by `ftxsgx-runner-cargo` (`mise run
+# run:sgx`). Pass the same values to `ftxsgx-elf2sgxs` when building a signed
+# production enclave (see DEV_README).
+#
+# The sizes are estimates, not measurements: a request alone can hold 13 MiB of
+# input plus a 16 MiB decompression bound, before ProveKit decodes the key and
+# proof. Measure on hardware and shrink.
+[package.metadata.fortanix-sgx]
+heap-size = 0x10000000  # 256 MiB
+stack-size = 0x800000   # 8 MiB per thread
+# Main thread + rayon's single worker (EDP reports no available parallelism),
+# with headroom. Every std/rayon thread needs one free TCS.
+threads = 4
+debug = false

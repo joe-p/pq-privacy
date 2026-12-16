@@ -12,6 +12,7 @@ use std::convert::TryInto;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
+mod c_shim;
 mod provekit;
 use provekit::{
     attestation_digest, verify_and_encode, MAX_PROOF_LEN, MAX_PUBLIC_INPUTS_LEN,
@@ -22,6 +23,21 @@ const DEFAULT_STORAGE_ADDR: &str = "127.0.0.1:9100"; // Host persistence shim
 const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8080"; // Client signing socket
 const HEADER_LEN: usize = 82; // 16 cpusvn + 2 isvsvn + 32 keyid + 16 attr + 4 misc + 12 nonce
 const MAX_SEALED_BLOB_LEN: usize = HEADER_LEN + 32 + 16; // seed + AES-GCM tag
+
+// Which enclave attributes the seal key is bound to. In `EGETKEY` a set mask bit
+// means "include this bit in the key derivation". These are the Intel SGX SDK
+// sealing defaults (`TSEAL_DEFAULT_FLAGSMASK`, XFRM mask 0,
+// `TSEAL_DEFAULT_MISCMASK`):
+//
+// * flags: INIT (bit 0), DEBUG (bit 1), bit 3 and the reserved high byte, so a
+//   DEBUG enclave can never derive a production enclave's seal key. MODE64BIT
+//   and the PROVISIONKEY/EINITTOKENKEY permissions are left out.
+// * XFRM: not bound, so the key survives a change in the CPU features
+//   (AVX/AVX-512, ...) the enclave is launched with.
+// * MISCSELECT: only the top four (security relevant) bits.
+const SEAL_FLAGS_MASK: u64 = 0xFF00_0000_0000_000B;
+const SEAL_XFRM_MASK: u64 = 0;
+const SEAL_MISC_MASK: u32 = 0xF000_0000;
 
 /// Hardware security metadata recorded when sealing and verified on unseal.
 #[derive(Clone, Debug)]
@@ -75,19 +91,19 @@ impl SgxHardware for RealSgxHardware {
     }
 
     fn egetkey_mrenclave(&self, id: &EnclaveIdentity, keyid: &[u8; 32]) -> io::Result<[u8; 16]> {
-        let mut req = sgx_isa::Keyrequest::default();
-        req.keyname = sgx_isa::Keyname::Seal as u16;
-        // Bind strictly to THIS exact binary's SHA-256 MRENCLAVE hash
-        req.keypolicy = sgx_isa::Keypolicy::MRENCLAVE;
-        req.cpusvn = id.cpusvn;
-        req.isvsvn = id.isvsvn;
-        req.keyid = *keyid;
-        // The SDM treats a bit set in ATTRIBUTEMASK as "not compared", so
-        // `!0` derives the same key in DEBUG and production enclaves. Clear the
-        // DEBUG (bit 1) and MODE64BIT (bit 2) bits so both are folded into the
-        // seal key and a debug enclave cannot unseal production data.
-        req.attributemask = !((1 << 1) | (1 << 2));
-        req.miscmask = !0;
+        let req = sgx_isa::Keyrequest {
+            keyname: sgx_isa::Keyname::Seal as u16,
+            // Bind strictly to THIS exact binary's SHA-256 MRENCLAVE hash
+            keypolicy: sgx_isa::Keypolicy::MRENCLAVE,
+            cpusvn: id.cpusvn,
+            isvsvn: id.isvsvn,
+            keyid: *keyid,
+            // EGETKEY reads the attributes from this enclave's SECS, not from
+            // `id`; the masks only choose which of them the key is bound to.
+            attributemask: [SEAL_FLAGS_MASK, SEAL_XFRM_MASK],
+            miscmask: SEAL_MISC_MASK,
+            ..Default::default()
+        };
 
         req.egetkey().map_err(|e| {
             io::Error::new(
@@ -101,12 +117,24 @@ impl SgxHardware for RealSgxHardware {
 // ============================================================================
 // 2. SOFTWARE EMULATOR BACKEND (Local dev / CI without SGX hardware)
 // ============================================================================
+/// Enclave attribute flag bits (Intel SDM `SECS.ATTRIBUTES.FLAGS`).
+#[cfg(not(target_env = "sgx"))]
+const ATTR_INIT: u64 = 1 << 0;
+#[cfg(all(test, not(target_env = "sgx")))]
+const ATTR_DEBUG: u64 = 1 << 1;
+#[cfg(not(target_env = "sgx"))]
+const ATTR_MODE64BIT: u64 = 1 << 2;
+
 #[cfg(not(target_env = "sgx"))]
 pub struct MockSgxHardware {
     pub mock_cpu_fuse: [u8; 32],
     pub mock_mrenclave: [u8; 32],
     pub current_cpusvn: [u8; 16],
     pub current_isvsvn: u16,
+    /// The simulated SECS attributes and MISCSELECT of the running enclave.
+    pub attribute_flags: u64,
+    pub attribute_xfrm: u64,
+    pub miscselect: u32,
 }
 
 #[cfg(not(target_env = "sgx"))]
@@ -117,6 +145,10 @@ impl Default for MockSgxHardware {
             mock_mrenclave: [0x22; 32],
             current_cpusvn: [0x01; 16],
             current_isvsvn: 1,
+            // An initialized, 64-bit, non-DEBUG enclave with x87 + SSE state.
+            attribute_flags: ATTR_INIT | ATTR_MODE64BIT,
+            attribute_xfrm: 0x3,
+            miscselect: 0,
         }
     }
 }
@@ -124,11 +156,14 @@ impl Default for MockSgxHardware {
 #[cfg(not(target_env = "sgx"))]
 impl SgxHardware for MockSgxHardware {
     fn self_identity(&self) -> EnclaveIdentity {
+        let mut attributes = [0u8; 16];
+        attributes[..8].copy_from_slice(&self.attribute_flags.to_le_bytes());
+        attributes[8..].copy_from_slice(&self.attribute_xfrm.to_le_bytes());
         EnclaveIdentity {
             cpusvn: self.current_cpusvn,
             isvsvn: self.current_isvsvn,
-            attributes: [0x04; 16], // Simulated 64-bit non-DEBUG enclave
-            miscselect: 0,
+            attributes,
+            miscselect: self.miscselect,
         }
     }
 
@@ -148,12 +183,15 @@ impl SgxHardware for MockSgxHardware {
             ));
         }
 
+        // Like the hardware, bind the key to the running enclave's own (masked)
+        // attributes, never to the attributes recorded in the request.
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.mock_cpu_fuse).unwrap();
         mac.update(&self.mock_mrenclave);
         mac.update(&id.cpusvn);
         mac.update(&id.isvsvn.to_le_bytes());
-        mac.update(&id.attributes);
-        mac.update(&id.miscselect.to_le_bytes());
+        mac.update(&(self.attribute_flags & SEAL_FLAGS_MASK).to_le_bytes());
+        mac.update(&(self.attribute_xfrm & SEAL_XFRM_MASK).to_le_bytes());
+        mac.update(&(self.miscselect & SEAL_MISC_MASK).to_le_bytes());
         mac.update(keyid);
 
         let full = mac.finalize().into_bytes();
@@ -482,8 +520,47 @@ pub fn run_server<H: SgxHardware>(hw: &H, storage_addr: &str, listen_addr: &str)
     Ok(())
 }
 
-fn addr_from_env(var: &str, default: &str) -> String {
-    std::env::var(var).unwrap_or_else(|_| default.to_string())
+/// The storage-shim and client socket addresses.
+///
+/// Command-line flags (`--storage ADDR`, `--listen ADDR`) win, then the
+/// `SGX_STORAGE_ADDR` / `SGX_LISTEN_ADDR` environment variables, then the
+/// defaults. Fortanix EDP does not pass the host environment into the enclave,
+/// so on real SGX hardware only the flags work; the variables are kept for the
+/// host build and its test harness.
+fn parse_addrs(args: impl IntoIterator<Item = String>) -> io::Result<(String, String)> {
+    let mut storage = None;
+    let mut listen = None;
+
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let slot = match arg.as_str() {
+            "--storage" => &mut storage,
+            "--listen" => &mut listen,
+            "-h" | "--help" => {
+                println!("usage: sgx-app [--storage ADDR] [--listen ADDR]");
+                std::process::exit(0);
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unexpected argument: {other}"),
+                ))
+            }
+        };
+        let value = args.next().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("{arg} needs a value"))
+        })?;
+        *slot = Some(value);
+    }
+
+    let resolve = |flag: Option<String>, var: &str, default: &str| {
+        flag.or_else(|| std::env::var(var).ok())
+            .unwrap_or_else(|| default.to_string())
+    };
+    Ok((
+        resolve(storage, "SGX_STORAGE_ADDR", DEFAULT_STORAGE_ADDR),
+        resolve(listen, "SGX_LISTEN_ADDR", DEFAULT_LISTEN_ADDR),
+    ))
 }
 
 fn main() -> io::Result<()> {
@@ -493,8 +570,7 @@ fn main() -> io::Result<()> {
     #[cfg(not(target_env = "sgx"))]
     let hw = MockSgxHardware::default();
 
-    let storage_addr = addr_from_env("SGX_STORAGE_ADDR", DEFAULT_STORAGE_ADDR);
-    let listen_addr = addr_from_env("SGX_LISTEN_ADDR", DEFAULT_LISTEN_ADDR);
+    let (storage_addr, listen_addr) = parse_addrs(std::env::args().skip(1))?;
 
     run_server(&hw, &storage_addr, &listen_addr)
 }
@@ -599,6 +675,43 @@ mod tests {
         let last = tampered_body.len() - 1;
         tampered_body[last] ^= 0xFF;
         assert!(unseal_seed(&hw, &tampered_body).is_err());
+    }
+
+    #[test]
+    fn test_seal_key_binds_debug_but_not_xfrm() {
+        let production = MockSgxHardware::default();
+        let blob = seal_seed(&production, &[0x24; 32]).unwrap();
+
+        // The same binary launched as a DEBUG enclave must not unseal it.
+        let debug = MockSgxHardware {
+            attribute_flags: production.attribute_flags | ATTR_DEBUG,
+            ..MockSgxHardware::default()
+        };
+        assert!(
+            unseal_seed(&debug, &blob).is_err(),
+            "a DEBUG enclave must not derive the production seal key"
+        );
+
+        // Launching with more CPU state (e.g. AVX) keeps the same seal key.
+        let more_xfrm = MockSgxHardware {
+            attribute_xfrm: 0x7,
+            ..MockSgxHardware::default()
+        };
+        let (seed, _) = unseal_seed(&more_xfrm, &blob).expect("XFRM is not bound");
+        assert_eq!(seed, [0x24; 32]);
+    }
+
+    #[test]
+    fn test_parse_addrs() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let (storage, listen) =
+            parse_addrs(args(&["--listen", "0.0.0.0:1", "--storage", "127.0.0.1:2"])).unwrap();
+        assert_eq!(storage, "127.0.0.1:2");
+        assert_eq!(listen, "0.0.0.0:1");
+
+        assert!(parse_addrs(args(&["--listen"])).is_err(), "missing value");
+        assert!(parse_addrs(args(&["--bogus", "x"])).is_err(), "unknown flag");
     }
 
     fn read_blob(s: &mut TcpStream) -> Vec<u8> {

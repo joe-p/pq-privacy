@@ -568,7 +568,9 @@ ML-DSA-65 key (post-quantum) and an Ed25519 key (classical, and directly usable
 as an Algorand account key). Both are derived from a single 32-byte master seed
 that is sealed with an SGX sealing key: the AES-128-GCM key comes from
 `ENCLU[EGETKEY]` bound to the enclave's `MRENCLAVE`, the CPU `CPUSVN` and
-`ISVSVN`, and the `DEBUG`/`MODE64BIT` attributes. The sealed blob lives on the
+`ISVSVN`, and the Intel SDK's default sealing attribute mask (which includes
+`DEBUG`, so a debug enclave cannot unseal a production enclave's seed, and
+excludes `XFRM`, so the seed survives a change in enabled CPU features). The sealed blob lives on the
 host, so the untrusted host only ever sees ciphertext. On startup the app
 unseals the seed (resealing if the CPU microcode SVN changed) and then serves a
 tiny TCP protocol:
@@ -640,10 +642,12 @@ of the master seed (`pq-privacy/sgx-app/mldsa65/v1` and
 `pq-privacy/sgx-app/ed25519/v1`), so the two private keys are independent,
 neither is the master seed, and neither reveals the other.
 
-The host-side persistence service is reached at `SGX_STORAGE_ADDR` (default
+The host-side persistence service is reached at `--storage ADDR` (default
 `127.0.0.1:9100`) and uses a matching two-command protocol (`0x01` load, `0x02`
-save). The client socket listens at `SGX_LISTEN_ADDR` (default
-`127.0.0.1:8080`).
+save). The client socket listens at `--listen ADDR` (default
+`127.0.0.1:8080`). The host build also reads `SGX_STORAGE_ADDR` /
+`SGX_LISTEN_ADDR` when the flags are absent, but an SGX enclave never sees the
+host environment, so on real hardware only the flags work.
 
 ### Verifier key trust model
 
@@ -702,12 +706,65 @@ command, checks both signatures over the returned message, checks that the
 message contains the public inputs but not the proof bytes, and checks that
 tampered public inputs, a tampered proof, and a wrong verifier key are rejected.
 
-To build the real SGX backend:
+### Running on SGX hardware
+
+The real backend targets [Fortanix EDP](https://edp.fortanix.com/)
+(`x86_64-fortanix-unknown-sgx`). Building it needs an x86_64 Linux host with
+`clang` and glibc headers, plus:
 
 ```sh
-rustup target add x86_64-fortanix-unknown-sgx
-cargo build -p sgx-app --target x86_64-fortanix-unknown-sgx
+rustup toolchain install nightly-2026-12-01 --target x86_64-fortanix-unknown-sgx
+cargo install fortanix-sgx-tools sgxs-tools
 ```
+
+- **Nightly:** `sgx-isa`'s `sgxstd` feature uses `#![feature(sgx_platform)]`,
+  so the SGX build is pinned to `nightly-2026-12-01`. Host builds and tests stay
+  on stable.
+- **C dependencies:** ProveKit links the zstd and liblzma C libraries. EDP has
+  no libc, so `sgx-app/src/c_shim.rs` supplies the symbols they reference: a
+  real `malloc`/`calloc`/`realloc`/`free` on top of Rust's allocator, and
+  single-threaded stubs for the `pthread_*`/signal/clock functions used only by
+  code the enclave never runs (liblzma's multi-threaded encoder and zstd's
+  dictionary builder). If a dependency bump adds an undefined symbol, the link
+  fails and names it; add it to the shim.
+- **LVI hardening:** the Rust code is LVI-hardened by the target itself, but
+  `cc` adds nothing for C. The mise tasks set
+  `CFLAGS_x86_64_fortanix_unknown_sgx` to clang's `-mlvi-hardening` and
+  `-x86-experimental-lvi-inline-asm-hardening`, which also hardens the
+  hand-written `.S` files (sha2-asm, blake3, zstd), so build the enclave
+  through them.
+
+Build, or build and launch with `ftxsgx-runner-cargo` (configured in
+`.cargo/config.toml`, enclave layout from `[package.metadata.fortanix-sgx]` in
+`sgx-app/Cargo.toml`):
+
+```sh
+mise run build:sgx
+mise run run:sgx -- --listen 0.0.0.0:8080 --storage 127.0.0.1:9100
+```
+
+with the storage shim running on the host as above. For a signed production
+enclave, convert and sign it with the same layout values:
+
+```sh
+ELF=target/x86_64-fortanix-unknown-sgx/release/sgx-app
+ftxsgx-elf2sgxs $ELF --heap-size 0x10000000 --stack-size 0x800000 --threads 4
+openssl genrsa -3 3072 > enclave-signing-key.pem   # once; keep it safe
+sgxs-sign --key enclave-signing-key.pem $ELF.sgxs $ELF.sig
+ftxsgx-runner $ELF.sgxs --listen 0.0.0.0:8080 --storage 127.0.0.1:9100
+```
+
+`sgxs-sign` without `-d` produces a non-debug enclave. The seal key is bound to
+`MRENCLAVE`, so any rebuild that changes the binary creates a new signing
+identity.
+
+The heap (256 MiB), per-thread stack (8 MiB) and thread count (4) are
+estimates, not measurements. rayon starts one worker because EDP reports no
+available parallelism, and every thread needs a free TCS. Measure on hardware
+and adjust.
+
+There is no remote attestation yet: nothing ties the enclave's public keys to
+its `MRENCLAVE` for a remote party.
 
 ## Witness format
 
