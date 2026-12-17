@@ -56,8 +56,12 @@ env = { CC_x86_64_fortanix_unknown_sgx = "clang", AR_x86_64_fortanix_unknown_sgx
 run = "cargo +nightly-2026-12-01 run -p sgx-app --bin sgx-app --release --target x86_64-fortanix-unknown-sgx --"
 
 [tasks."test:sgx:provekit"]
-description = "Run the opt-in sgx-app ProveKit verify + sign end-to-end test"
-run = "cargo test -p sgx-app -- --ignored"
+description = "Run the opt-in sgx-app ProveKit verify + sign end-to-end test (mock enclave)"
+run = "cargo test -p sgx-app -- --ignored --skip test_provekit_verify_then_sign_real_enclave"
+
+[tasks."test:sgx:enclave"]
+description = "Run the ProveKit verify + sign test against sgx-app in a real SGX enclave"
+run = "bash scripts/test-sgx-enclave.sh"
 
 [tasks."test:zk"]
 description = "Run every opt-in ZK prove/verify e2e test"

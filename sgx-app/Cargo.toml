@@ -15,16 +15,20 @@ provekit-common.workspace = true
 provekit-verifier.workspace = true
 sha2 = { version = "0.10", default-features = false }
 xz2 = "0.1"
-zstd = "0.14"
 
 # Real SGX hardware instructions (compiled only when targeting Fortanix EDP)
 [target.'cfg(target_env = "sgx")'.dependencies]
 sgx-isa = { version = "0.6", features = ["sgxstd"] }
+# zstd's default runtime CPU dispatch executes CPUID, which is illegal in an
+# SGX enclave (it traps with #UD). `thin` disables DYNAMIC_BMI2 and the BMI2
+# assembly path; the enclave only decompresses fixed ProveKit files.
+zstd = { version = "0.14", features = ["thin"] }
 
 # Host-side software emulation for local dev & `cargo test` without SGX hardware
 [target.'cfg(not(target_env = "sgx"))'.dependencies]
 hmac = "0.12"
 getrandom = "0.2"
+zstd = "0.14"
 
 [dev-dependencies]
 proving = { path = "../proving" }

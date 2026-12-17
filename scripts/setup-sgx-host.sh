@@ -189,9 +189,9 @@ Setup done. Next steps
    Note: MRENCLAVE is bound to the signed binary, so any rebuild changes the
    enclave's signing identity and invalidates the old sealed state.
 
-5. Proof-backed SGX test (needs nargo, in addition to provekit-cli):
-     noirup -v 1.0.0
-     mise run test:sgx:provekit
+5. Proof-backed SGX tests:
+     mise run test:sgx:provekit   # host build with mock SGX backend
+     mise run test:sgx:enclave    # real SGX enclave (needs the setup above)
 
    Optional (contract/UltraHonk e2e, not needed for sgx-app):
      bbup -v 6.0.0

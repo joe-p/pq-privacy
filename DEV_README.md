@@ -698,7 +698,8 @@ The full proof-backed verification path is opt-in because it generates real
 ProveKit keys and a proof with `provekit-cli` and `nargo`:
 
 ```sh
-cargo test -p sgx-app -- --ignored   # or: mise run test:sgx:provekit
+cargo test -p sgx-app -- --ignored --skip test_provekit_verify_then_sign_real_enclave
+# or: mise run test:sgx:provekit
 ```
 
 It proves the deposit circuit, verifies the proof through the `0x03` socket
@@ -725,8 +726,10 @@ cargo install fortanix-sgx-tools sgxs-tools
   real `malloc`/`calloc`/`realloc`/`free` on top of Rust's allocator, and
   single-threaded stubs for the `pthread_*`/signal/clock functions used only by
   code the enclave never runs (liblzma's multi-threaded encoder and zstd's
-  dictionary builder). If a dependency bump adds an undefined symbol, the link
-  fails and names it; add it to the shim.
+  dictionary builder). zstd is compiled with its `thin` feature on the SGX
+  target because its default runtime CPU dispatch executes `CPUID`, which
+  faults inside an enclave. If a dependency bump adds an undefined symbol, the
+  link fails and names it; add it to the shim.
 - **glibc headers on a bare-metal target:** EDP has no C sysroot, so the mise
   tasks borrow the host's glibc headers with `-isystem`. glibc's
   `bits/floatn.h` assumes clang on x86_64 supports `_Float128`/`__float128`,
@@ -750,8 +753,26 @@ mise run build:sgx
 mise run run:sgx -- --listen 0.0.0.0:8080 --storage 127.0.0.1:9100
 ```
 
-with the storage shim running on the host as above. For a signed production
-enclave, convert and sign it with the same layout values:
+with the storage shim running on the host as above.
+
+The proof-backed verification test can run against the real enclave binary on
+SGX hardware:
+
+```sh
+mise run test:sgx:enclave
+```
+
+It builds the Fortanix EDP enclave, converts and signs it, starts the
+file-backed storage shim in a temporary directory, launches the enclave on
+random localhost ports, and runs `test_provekit_verify_then_sign_real_enclave`
+against it. The test fetches the enclave's own public keys over the `0x01`
+command, proves the deposit circuit, verifies the proof through `0x03`, checks
+both signatures over the attested message with the enclave's keys, and checks
+that tampered public inputs, a tampered proof, and a wrong verifier key are
+rejected. It re-executes itself through `sg sgx` if the current login session
+does not yet have the new group.
+
+For a signed production enclave, convert and sign it with the same layout values:
 
 ```sh
 ELF=target/x86_64-fortanix-unknown-sgx/release/sgx-app

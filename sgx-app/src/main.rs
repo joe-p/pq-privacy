@@ -822,14 +822,13 @@ mod tests {
         (status[0], blobs)
     }
 
-    #[test]
-    #[ignore = "requires provekit-cli and nargo; run `mise run test:sgx:provekit`"]
-    fn test_provekit_verify_then_sign_socket() {
+    /// Generate one real deposit proof and its verifier key in an isolated
+    /// temporary directory.
+    fn deposit_proof_artifacts(label: &str) -> (std::path::PathBuf, Vec<u8>, Vec<u8>, Vec<u8>) {
         use proving::{Backend, BackendKind};
 
-        // Generate one real deposit proof and its verifier key.
         let out_dir = std::env::temp_dir().join(format!(
-            "pq-privacy-sgx-app-provekit-{}",
+            "pq-privacy-sgx-app-provekit-{label}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&out_dir);
@@ -848,6 +847,93 @@ mod tests {
             .iter()
             .flat_map(|element| element.iter().copied())
             .collect();
+        (out_dir, verifier_key, proof, public_inputs)
+    }
+
+    /// Check the attested message and both signature halves against the
+    /// enclave's public keys.
+    fn assert_valid_provekit_response(
+        blobs: &[Vec<u8>],
+        mldsa_vk: &[u8],
+        ed25519_vk: &[u8; 32],
+        verifier_key: &[u8],
+        proof: &[u8],
+        public_inputs: &[u8],
+    ) {
+        let message = &blobs[0];
+        let mldsa_sig = &blobs[1];
+        let ed25519_sig = &blobs[2];
+
+        assert!(message.starts_with(provekit::MESSAGE_DOMAIN));
+        assert!(
+            contains(message, &Sha256::digest(verifier_key)),
+            "message must bind the verifier key digest"
+        );
+        assert!(
+            contains(message, public_inputs),
+            "message must bind the public inputs"
+        );
+        assert!(
+            !contains(message, proof),
+            "message must not contain the proof or any private witness data"
+        );
+
+        // Both signature halves cover the SHA-512/256 digest of the returned
+        // message, which is what the TeeVerifier logic sig recomputes on chain.
+        let digest = attestation_digest(message);
+        let enc_vk = EncodedVk::<MlDsa65>::try_from(mldsa_vk).unwrap();
+        let remote_vk = VerifyingKey::<MlDsa65>::decode(&enc_vk);
+        let enc_sig = EncodedSignature::<MlDsa65>::try_from(mldsa_sig.as_slice()).unwrap();
+        let sig = Signature::<MlDsa65>::decode(&enc_sig).unwrap();
+        remote_vk
+            .verify(&digest, &sig)
+            .expect("ML-DSA-65 signature over the message digest");
+
+        let remote_ed_vk = Ed25519VerifyingKey::from_bytes(ed25519_vk).unwrap();
+        let ed_sig_bytes: [u8; 64] = ed25519_sig.as_slice().try_into().unwrap();
+        let ed_sig = Ed25519Signature::from_bytes(&ed_sig_bytes);
+        remote_ed_vk
+            .verify(&digest, &ed_sig)
+            .expect("Ed25519 signature over the message digest");
+    }
+
+    /// Check that the server accepts nothing but the proof's own statement.
+    fn assert_provekit_rejections(
+        addr: std::net::SocketAddr,
+        verifier_key: &[u8],
+        proof: &[u8],
+        public_inputs: &[u8],
+    ) {
+        // Public inputs the proof did not authorize are rejected.
+        let mut wrong_inputs = public_inputs.to_vec();
+        wrong_inputs[0] ^= 0x01;
+        let (status, blobs) = provekit_request(addr, verifier_key, proof, &wrong_inputs);
+        assert_eq!(status, 0x01, "tampered public inputs were accepted");
+        assert!(
+            String::from_utf8_lossy(&blobs[0]).contains("does not match"),
+            "unexpected rejection reason: {}",
+            String::from_utf8_lossy(&blobs[0])
+        );
+
+        // A proof that no longer verifies is rejected.
+        let mut tampered_proof = proof.to_vec();
+        let middle = tampered_proof.len() / 2;
+        tampered_proof[middle] ^= 0x01;
+        let (status, _) = provekit_request(addr, verifier_key, &tampered_proof, public_inputs);
+        assert_eq!(status, 0x01, "tampered proof was accepted");
+
+        // A verifier key that does not match the proof is rejected.
+        let mut wrong_key = verifier_key.to_vec();
+        let middle = wrong_key.len() / 2;
+        wrong_key[middle] ^= 0x01;
+        let (status, _) = provekit_request(addr, &wrong_key, proof, public_inputs);
+        assert_eq!(status, 0x01, "wrong verifier key was accepted");
+    }
+
+    #[test]
+    #[ignore = "requires provekit-cli and nargo; run `mise run test:sgx:provekit`"]
+    fn test_provekit_verify_then_sign_socket() {
+        let (out_dir, verifier_key, proof, public_inputs) = deposit_proof_artifacts("socket");
 
         let keys = HybridKeypair {
             mldsa: SigningKey::<MlDsa65>::from_seed(&B32::from([0x33u8; 32])),
@@ -869,67 +955,59 @@ mod tests {
         // A valid proof, matching public inputs, and the matching key are accepted and signed.
         let (status, blobs) = provekit_request(addr, &verifier_key, &proof, &public_inputs);
         assert_eq!(status, 0x00, "valid proof rejected: {blobs:?}");
-        let message = &blobs[0];
-        let mldsa_sig = &blobs[1];
-        let ed25519_sig = &blobs[2];
-
-        assert!(message.starts_with(provekit::MESSAGE_DOMAIN));
-        assert!(
-            contains(message, &Sha256::digest(&verifier_key)),
-            "message must bind the verifier key digest"
+        assert_valid_provekit_response(
+            &blobs,
+            expected.mldsa.as_slice(),
+            &expected.ed25519,
+            &verifier_key,
+            &proof,
+            &public_inputs,
         );
-        assert!(
-            contains(message, &public_inputs),
-            "message must bind the public inputs"
+        assert_provekit_rejections(addr, &verifier_key, &proof, &public_inputs);
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    /// Exercise the ProveKit verify+sign path against an `sgx-app` running in a
+    /// real SGX enclave. `mise run test:sgx:enclave` builds, launches and
+    /// removes the enclave, and sets `SGX_ENCLAVE_ADDR` for this test.
+    #[test]
+    #[ignore = "requires a running SGX enclave; run `mise run test:sgx:enclave`"]
+    fn test_provekit_verify_then_sign_real_enclave() {
+        let addr: std::net::SocketAddr = std::env::var("SGX_ENCLAVE_ADDR")
+            .expect(
+                "SGX_ENCLAVE_ADDR must point at a running sgx-app enclave; \
+                 use `mise run test:sgx:enclave`",
+            )
+            .parse()
+            .expect("SGX_ENCLAVE_ADDR must be a socket address");
+
+        let (out_dir, verifier_key, proof, public_inputs) = deposit_proof_artifacts("enclave");
+
+        // Fetch the keys the enclave derived from its real sealing key. They
+        // are not fixtures: the seed was sealed with ENCLU[EGETKEY] on boot.
+        let mut s = TcpStream::connect(addr).expect("connect to enclave");
+        s.write_all(&[0x01]).unwrap();
+        let mldsa_vk = read_blob(&mut s);
+        let ed25519_vk = read_blob(&mut s);
+        assert_eq!(mldsa_vk.len(), 1952, "expected an ML-DSA-65 verifier key");
+        let ed25519_vk: [u8; 32] = ed25519_vk
+            .as_slice()
+            .try_into()
+            .expect("expected a 32-byte Ed25519 verifier key");
+
+        // A valid proof, matching public inputs, and the matching key are accepted and signed.
+        let (status, blobs) = provekit_request(addr, &verifier_key, &proof, &public_inputs);
+        assert_eq!(status, 0x00, "valid proof rejected by enclave: {blobs:?}");
+        assert_valid_provekit_response(
+            &blobs,
+            &mldsa_vk,
+            &ed25519_vk,
+            &verifier_key,
+            &proof,
+            &public_inputs,
         );
-        assert!(
-            !contains(message, &proof),
-            "message must not contain the proof or any private witness data"
-        );
-
-        // Both signature halves cover the SHA-512/256 digest of the returned
-        // message, which is what the TeeVerifier logic sig recomputes on chain.
-        let digest = attestation_digest(message);
-        let enc_vk = EncodedVk::<MlDsa65>::try_from(expected.mldsa.as_slice()).unwrap();
-        let remote_vk = VerifyingKey::<MlDsa65>::decode(&enc_vk);
-        let enc_sig = EncodedSignature::<MlDsa65>::try_from(mldsa_sig.as_slice()).unwrap();
-        let sig = Signature::<MlDsa65>::decode(&enc_sig).unwrap();
-        remote_vk
-            .verify(&digest, &sig)
-            .expect("ML-DSA-65 signature over the message digest");
-
-        let vk_bytes: [u8; 32] = expected.ed25519;
-        let remote_ed_vk = Ed25519VerifyingKey::from_bytes(&vk_bytes).unwrap();
-        let ed_sig_bytes: [u8; 64] = ed25519_sig.as_slice().try_into().unwrap();
-        let ed_sig = Ed25519Signature::from_bytes(&ed_sig_bytes);
-        remote_ed_vk
-            .verify(&digest, &ed_sig)
-            .expect("Ed25519 signature over the message digest");
-
-        // Public inputs the proof did not authorize are rejected.
-        let mut wrong_inputs = public_inputs.clone();
-        wrong_inputs[0] ^= 0x01;
-        let (status, blobs) = provekit_request(addr, &verifier_key, &proof, &wrong_inputs);
-        assert_eq!(status, 0x01, "tampered public inputs were accepted");
-        assert!(
-            String::from_utf8_lossy(&blobs[0]).contains("does not match"),
-            "unexpected rejection reason: {}",
-            String::from_utf8_lossy(&blobs[0])
-        );
-
-        // A proof that no longer verifies is rejected.
-        let mut tampered_proof = proof.clone();
-        let middle = tampered_proof.len() / 2;
-        tampered_proof[middle] ^= 0x01;
-        let (status, _) = provekit_request(addr, &verifier_key, &tampered_proof, &public_inputs);
-        assert_eq!(status, 0x01, "tampered proof was accepted");
-
-        // A verifier key that does not match the proof is rejected.
-        let mut wrong_key = verifier_key.clone();
-        let middle = wrong_key.len() / 2;
-        wrong_key[middle] ^= 0x01;
-        let (status, _) = provekit_request(addr, &wrong_key, &proof, &public_inputs);
-        assert_eq!(status, 0x01, "wrong verifier key was accepted");
+        assert_provekit_rejections(addr, &verifier_key, &proof, &public_inputs);
 
         let _ = std::fs::remove_dir_all(&out_dir);
     }
