@@ -727,6 +727,13 @@ cargo install fortanix-sgx-tools sgxs-tools
   code the enclave never runs (liblzma's multi-threaded encoder and zstd's
   dictionary builder). If a dependency bump adds an undefined symbol, the link
   fails and names it; add it to the shim.
+- **glibc headers on a bare-metal target:** EDP has no C sysroot, so the mise
+  tasks borrow the host's glibc headers with `-isystem`. glibc's
+  `bits/floatn.h` assumes clang on x86_64 supports `_Float128`/`__float128`,
+  which clang rejects for the underlying `x86_64-elf` target. Defining
+  `__INTEL_LLVM_COMPILER` and `SYCL_LANGUAGE_VERSION` makes glibc take its
+  existing "no `_Float128`" branch (`__HAVE_FLOAT128=0`), which the C libraries
+  do not use.
 - **LVI hardening:** the Rust code is LVI-hardened by the target itself, but
   `cc` adds nothing for C. The mise tasks set
   `CFLAGS_x86_64_fortanix_unknown_sgx` to clang's `-mlvi-hardening` and

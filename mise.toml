@@ -47,12 +47,12 @@ run = "cargo test -p sgx-app"
 
 [tasks."build:sgx"]
 description = "Build sgx-app for real SGX hardware (Fortanix EDP; x86_64 Linux host with clang)"
-env = { CC_x86_64_fortanix_unknown_sgx = "clang", AR_x86_64_fortanix_unknown_sgx = "ar", CFLAGS_x86_64_fortanix_unknown_sgx = "-isystem/usr/include/x86_64-linux-gnu -isystem/usr/include -mlvi-hardening -mllvm -x86-experimental-lvi-inline-asm-hardening" }
+env = { CC_x86_64_fortanix_unknown_sgx = "clang", AR_x86_64_fortanix_unknown_sgx = "ar", CFLAGS_x86_64_fortanix_unknown_sgx = "-isystem/usr/include/x86_64-linux-gnu -isystem/usr/include -D__INTEL_LLVM_COMPILER=1 -DSYCL_LANGUAGE_VERSION=1 -mlvi-hardening -mllvm -x86-experimental-lvi-inline-asm-hardening" }
 run = "cargo +nightly-2026-12-01 build -p sgx-app --bin sgx-app --release --target x86_64-fortanix-unknown-sgx"
 
 [tasks."run:sgx"]
 description = "Build and launch sgx-app in an SGX enclave; pass enclave flags after `--`"
-env = { CC_x86_64_fortanix_unknown_sgx = "clang", AR_x86_64_fortanix_unknown_sgx = "ar", CFLAGS_x86_64_fortanix_unknown_sgx = "-isystem/usr/include/x86_64-linux-gnu -isystem/usr/include -mlvi-hardening -mllvm -x86-experimental-lvi-inline-asm-hardening" }
+env = { CC_x86_64_fortanix_unknown_sgx = "clang", AR_x86_64_fortanix_unknown_sgx = "ar", CFLAGS_x86_64_fortanix_unknown_sgx = "-isystem/usr/include/x86_64-linux-gnu -isystem/usr/include -D__INTEL_LLVM_COMPILER=1 -DSYCL_LANGUAGE_VERSION=1 -mlvi-hardening -mllvm -x86-experimental-lvi-inline-asm-hardening" }
 run = "cargo +nightly-2026-12-01 run -p sgx-app --bin sgx-app --release --target x86_64-fortanix-unknown-sgx --"
 
 [tasks."test:sgx:provekit"]
